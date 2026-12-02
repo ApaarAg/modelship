@@ -9,6 +9,7 @@ from modelship.cli.candidate_cmd import candidate_app
 from modelship.cli.data_cmd import data_app
 from modelship.cli.doctor import run_doctor
 from modelship.cli.hash_cmd import hash_app
+from modelship.cli.train_cmd import train_app
 from modelship.version import __version__
 
 app = typer.Typer(
@@ -20,6 +21,7 @@ app = typer.Typer(
 app.add_typer(hash_app, name="hash")
 app.add_typer(candidate_app, name="candidate")
 app.add_typer(data_app, name="data")
+app.add_typer(train_app, name="train")
 
 
 @app.command()

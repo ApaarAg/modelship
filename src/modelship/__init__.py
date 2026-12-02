@@ -11,6 +11,7 @@ from modelship.exceptions import (
     DataValidationError,
     EnvironmentCheckError,
     ModelShipError,
+    TrainingError,
 )
 from modelship.logging import configure_logging, get_logger
 from modelship.version import __version__, get_version
@@ -26,6 +27,7 @@ __all__ = [
     "EnvironmentCheckError",
     "ModelShipConfig",
     "ModelShipError",
+    "TrainingError",
     "__version__",
     "configure_logging",
     "get_logger",

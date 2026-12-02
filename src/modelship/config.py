@@ -30,6 +30,16 @@ class ModelShipConfig(BaseSettings):
     work_dir: Path = Path(".modelship")
     data_dir: Path = Path(".modelship") / "data"
     artifacts_dir: Path = Path(".modelship") / "artifacts"
+    mlflow_tracking_uri: str | None = None
+    mlflow_experiment_name: str = "modelship-pets"
+
+    @property
+    def resolved_mlflow_tracking_uri(self) -> str:
+        """Return configured MLflow tracking URI or default local SQLite backend."""
+        if self.mlflow_tracking_uri and self.mlflow_tracking_uri.strip():
+            return self.mlflow_tracking_uri.strip()
+        db_path = (self.work_dir / "mlflow.db").resolve().as_posix()
+        return f"sqlite:///{db_path}"
 
     @field_validator("env", "log_format", mode="before")
     @classmethod

@@ -14,8 +14,12 @@ authors = [
 ]
 dependencies = [
     "dvc>=3.55.0",
+    "mlflow>=3.0.0",
     "pillow>=11.0.0",
     "pydantic-settings>=2.6.0",
+    "safetensors>=0.4.5",
+    "torch>=2.5.0",
+    "torchvision>=0.20.0",
     "typer>=0.15.0",
 ]
 

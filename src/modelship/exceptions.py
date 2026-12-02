@@ -46,6 +46,10 @@ class DataValidationError(ModelShipError):
     """Raised when dataset inspection or validation detects critical integrity failures."""
 
 
+class TrainingError(ModelShipError):
+    """Raised when model training, checkpointing, or dataset loading fails."""
+
+
 class CLIError(ModelShipError):
     """Raised when a CLI command fails to execute."""
 
