@@ -1,1 +1,91 @@
-"""Release receipts and audit trails (reserved for future milestones)."""
+"""Release engineering, signed receipts, attestations, and authorization."""
+
+from modelship.receipts.attestations import (
+    AttestationPolicy,
+    AttestationProvider,
+    GitHubCLIAttestationProvider,
+    save_attestation_evidence,
+)
+from modelship.receipts.authorization import (
+    activate_release,
+    authorize_promotion,
+    authorize_rollback,
+    load_rollback_authorization,
+)
+from modelship.receipts.lifecycle import (
+    compute_receipt_sha256,
+    create_release,
+    get_active_release,
+    list_releases,
+    load_release,
+    load_release_receipt,
+    revoke_release,
+    verify_release,
+)
+from modelship.receipts.models import (
+    AttestationEvidence,
+    AuthorizationPolicy,
+    KeyMetadata,
+    PromotionAuthorization,
+    ReceiptVerificationResult,
+    ReceiptVerificationStatus,
+    ReleaseReceipt,
+    ReleaseRecord,
+    ReleaseStatus,
+    RollbackAuthorization,
+    SignatureEnvelope,
+    TrustPolicy,
+)
+from modelship.receipts.signing import (
+    generate_signing_keypair,
+    list_keys,
+    load_trust_policy,
+    save_trust_policy,
+    set_key_status,
+    sign_receipt,
+    trust_public_key,
+    verify_keypair_integrity,
+    verify_receipt_signature,
+)
+from modelship.receipts.verification import verify_release_receipt
+
+__all__ = [
+    "AttestationEvidence",
+    "AttestationPolicy",
+    "AttestationProvider",
+    "AuthorizationPolicy",
+    "GitHubCLIAttestationProvider",
+    "KeyMetadata",
+    "PromotionAuthorization",
+    "ReceiptVerificationResult",
+    "ReceiptVerificationStatus",
+    "ReleaseReceipt",
+    "ReleaseRecord",
+    "ReleaseStatus",
+    "RollbackAuthorization",
+    "SignatureEnvelope",
+    "TrustPolicy",
+    "activate_release",
+    "authorize_promotion",
+    "authorize_rollback",
+    "compute_receipt_sha256",
+    "create_release",
+    "generate_signing_keypair",
+    "get_active_release",
+    "list_keys",
+    "list_releases",
+    "load_release",
+    "load_release_receipt",
+    "load_rollback_authorization",
+    "load_trust_policy",
+    "revoke_release",
+    "save_attestation_evidence",
+    "save_trust_policy",
+    "set_key_status",
+    "sign_receipt",
+    "trust_public_key",
+    "verify_keypair_integrity",
+    "verify_receipt_signature",
+    "verify_release",
+    "verify_release_receipt",
+]

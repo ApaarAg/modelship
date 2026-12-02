@@ -79,6 +79,7 @@ class PetsManifestDataset(Dataset[tuple[torch.Tensor, int]]):
         transform: Callable[[Image.Image], torch.Tensor] | None = None,
         class_to_idx: dict[str, int] | None = None,
         validate_paths: bool = True,
+        manifest_path: Path | str | None = None,
     ) -> None:
         if split not in _ALLOWED_SPLITS:
             raise TrainingError(
@@ -89,7 +90,11 @@ class PetsManifestDataset(Dataset[tuple[torch.Tensor, int]]):
 
         pets_root = Path(data_dir) / "pets"
         self.extracted_dir = (pets_root / "extracted").resolve()
-        self.manifest_path = pets_root / "splits" / f"{split}.json"
+        self.manifest_path = (
+            Path(manifest_path)
+            if manifest_path is not None
+            else (pets_root / "splits" / f"{split}.json")
+        )
         self.split = split
         self.transform = transform
 

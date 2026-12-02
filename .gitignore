@@ -19,6 +19,8 @@ ENV/
 mlflow.db
 mlruns/
 *.safetensors
+*.private.pem
+keys/
 
 # Testing & linting caches
 .pytest_cache/

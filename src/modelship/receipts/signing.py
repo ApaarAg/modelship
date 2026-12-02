@@ -1,0 +1,478 @@
+"""Ed25519 cryptographic signing, key management, and trust policy verification."""
+
+import base64
+import hashlib
+import json
+import os
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
+from modelship.config import load_config
+from modelship.exceptions import SignatureError
+from modelship.receipts.lifecycle import (
+    _validate_identifier,
+    compute_receipt_sha256,
+    load_release_receipt,
+)
+from modelship.receipts.models import (
+    KeyMetadata,
+    SignatureEnvelope,
+    TrustPolicy,
+    VerificationDetail,
+)
+from modelship.receipts.store import atomic_write_text, releases_root
+
+
+def default_keys_dir(keys_dir: Path | str | None = None) -> Path:
+    """Resolve the local key storage directory."""
+    if keys_dir is not None:
+        return Path(keys_dir)
+    return load_config().work_dir / "keys"
+
+
+def default_trust_policy_path(trust_policy_path: Path | str | None = None) -> Path:
+    """Resolve the local trust policy JSON path."""
+    if trust_policy_path is not None:
+        return Path(trust_policy_path)
+    return load_config().work_dir / "trust" / "trust_policy.json"
+
+
+def load_trust_policy(*, trust_policy_path: Path | str | None = None) -> TrustPolicy:
+    """Load the configured ``TrustPolicy`` or return an empty default policy."""
+    path = default_trust_policy_path(trust_policy_path)
+    if not path.is_file():
+        return TrustPolicy()
+    try:
+        return TrustPolicy.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SignatureError(
+            f"Corrupted trust policy at '{path}': {exc}",
+            details={"path": str(path)},
+        ) from exc
+
+
+def save_trust_policy(
+    policy: TrustPolicy,
+    *,
+    trust_policy_path: Path | str | None = None,
+) -> Path:
+    """Persist ``TrustPolicy`` atomically."""
+    path = default_trust_policy_path(trust_policy_path)
+    atomic_write_text(path, json.dumps(policy.model_dump(mode="python"), indent=2, sort_keys=True))
+    return path
+
+
+def generate_signing_keypair(
+    key_id: str,
+    *,
+    keys_dir: Path | str | None = None,
+    trust_policy_path: Path | str | None = None,
+    trust_key: bool = False,
+    note: str | None = None,
+) -> KeyMetadata:
+    """Generate an Ed25519 signing keypair and store public/private PEM files separately.
+
+    Never returns, logs, or embeds private key material in metadata.
+    """
+    safe_key_id = _validate_identifier(key_id, field_name="key_id")
+    root = default_keys_dir(keys_dir)
+    priv_path = root / f"{safe_key_id}.private.pem"
+    pub_path = root / f"{safe_key_id}.public.pem"
+    meta_path = root / f"{safe_key_id}.meta.json"
+
+    if priv_path.exists() or pub_path.exists() or meta_path.exists():
+        raise SignatureError(
+            f"Signing key '{safe_key_id}' already exists in {root}.",
+            details={"key_id": safe_key_id},
+        )
+
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key()
+
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pub_pem = public_key.public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
+    pub_sha256 = hashlib.sha256(pub_pem.encode("utf-8")).hexdigest()
+
+    root.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(priv_path, priv_pem)
+    if sys.platform != "win32":
+        os.chmod(priv_path, 0o600)
+    atomic_write_text(pub_path, pub_pem)
+
+    meta = KeyMetadata(
+        key_id=safe_key_id,
+        algorithm="ed25519",
+        public_key_pem=pub_pem,
+        public_key_sha256=pub_sha256,
+        status="active",
+        created_at=datetime.now(tz=UTC).isoformat(),
+        note=note,
+    )
+    atomic_write_text(
+        meta_path, json.dumps(meta.model_dump(mode="python"), indent=2, sort_keys=True)
+    )
+
+    if trust_key:
+        trust_public_key(meta, trust_policy_path=trust_policy_path)
+
+    return meta
+
+
+def list_keys(*, keys_dir: Path | str | None = None) -> list[KeyMetadata]:
+    """List public key metadata records in ``keys_dir`` (never accesses private keys)."""
+    root = default_keys_dir(keys_dir)
+    if not root.is_dir():
+        return []
+    keys: list[KeyMetadata] = []
+    for meta_file in sorted(root.glob("*.meta.json")):
+        keys.append(KeyMetadata.model_validate_json(meta_file.read_text(encoding="utf-8")))
+    return keys
+
+
+def trust_public_key(
+    key_meta: KeyMetadata,
+    *,
+    trust_policy_path: Path | str | None = None,
+) -> TrustPolicy:
+    """Add or activate a public key in ``TrustPolicy``."""
+    policy = load_trust_policy(trust_policy_path=trust_policy_path)
+    updated_keys = dict(policy.trusted_keys)
+    updated_keys[key_meta.key_id] = key_meta.model_copy(update={"status": "active"})
+    new_policy = policy.model_copy(update={"trusted_keys": updated_keys})
+    save_trust_policy(new_policy, trust_policy_path=trust_policy_path)
+    return new_policy
+
+
+def set_key_status(
+    key_id: str,
+    status: str,
+    *,
+    keys_dir: Path | str | None = None,
+    trust_policy_path: Path | str | None = None,
+) -> TrustPolicy:
+    """Update a key's status (``active``, ``retired``, ``revoked``) for rotation/revocation."""
+    safe_key_id = _validate_identifier(key_id, field_name="key_id")
+    if status not in ("active", "retired", "revoked"):
+        raise SignatureError(f"Invalid key status: {status!r}")
+
+    policy = load_trust_policy(trust_policy_path=trust_policy_path)
+    updated_keys = dict(policy.trusted_keys)
+    if safe_key_id in updated_keys:
+        updated_keys[safe_key_id] = updated_keys[safe_key_id].model_copy(update={"status": status})
+        policy = policy.model_copy(update={"trusted_keys": updated_keys})
+        save_trust_policy(policy, trust_policy_path=trust_policy_path)
+
+    meta_path = default_keys_dir(keys_dir) / f"{safe_key_id}.meta.json"
+    if meta_path.is_file():
+        meta = KeyMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
+        updated_meta = meta.model_copy(update={"status": status})
+        atomic_write_text(
+            meta_path,
+            json.dumps(updated_meta.model_dump(mode="python"), indent=2, sort_keys=True),
+        )
+    return policy
+
+
+def verify_keypair_integrity(
+    key_id: str,
+    *,
+    keys_dir: Path | str | None = None,
+    trust_policy_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify public/private key consistency without exposing private material."""
+    safe_key_id = _validate_identifier(key_id, field_name="key_id")
+    root = default_keys_dir(keys_dir)
+    priv_path = root / f"{safe_key_id}.private.pem"
+    pub_path = root / f"{safe_key_id}.public.pem"
+
+    if not pub_path.is_file():
+        raise SignatureError(f"Public key not found for '{safe_key_id}': {pub_path}")
+    if not priv_path.is_file():
+        raise SignatureError(f"Private key not found for '{safe_key_id}': {priv_path}")
+
+    pub_pem = pub_path.read_text(encoding="utf-8")
+    pub_key = serialization.load_pem_public_key(pub_pem.encode("utf-8"))
+    priv_key = serialization.load_pem_private_key(
+        priv_path.read_bytes(),
+        password=None,
+    )
+    if not isinstance(pub_key, Ed25519PublicKey) or not isinstance(priv_key, Ed25519PrivateKey):
+        raise SignatureError(f"Key '{safe_key_id}' is not an Ed25519 keypair.")
+
+    probe = b"modelship-key-integrity-probe"
+    sig = priv_key.sign(probe)
+    try:
+        pub_key.verify(sig, probe)
+    except InvalidSignature as exc:
+        raise SignatureError(f"Public/private key mismatch for '{safe_key_id}'.") from exc
+
+    policy = load_trust_policy(trust_policy_path=trust_policy_path)
+    trusted_entry = policy.trusted_keys.get(safe_key_id)
+    is_trusted = (
+        trusted_entry is not None
+        and trusted_entry.status == "active"
+        and trusted_entry.public_key_pem.strip() == pub_pem.strip()
+    )
+    return {
+        "key_id": safe_key_id,
+        "algorithm": "ed25519",
+        "keypair_valid": True,
+        "trusted": is_trusted,
+        "trust_status": trusted_entry.status if trusted_entry else "untrusted",
+        "public_key_sha256": hashlib.sha256(pub_pem.encode("utf-8")).hexdigest(),
+    }
+
+
+def sign_receipt(
+    release_id: str,
+    *,
+    key_id: str,
+    keys_dir: Path | str | None = None,
+    output_dir: Path | str | None = None,
+    signer_mode: str = "local",
+) -> SignatureEnvelope:
+    """Sign a release's canonical ``receipt.json`` using Ed25519 and write ``signature.json``."""
+    safe_rel_id = _validate_identifier(release_id, field_name="release_id")
+    safe_key_id = _validate_identifier(key_id, field_name="key_id")
+    if signer_mode not in ("local", "ci"):
+        raise SignatureError(f"Invalid signer_mode: {signer_mode!r}")
+
+    priv_path = default_keys_dir(keys_dir) / f"{safe_key_id}.private.pem"
+    if not priv_path.is_file():
+        raise SignatureError(
+            f"Private signing key not found for key_id '{safe_key_id}'.",
+            details={"key_id": safe_key_id},
+        )
+
+    receipt = load_release_receipt(safe_rel_id, output_dir=output_dir)
+    canonical_bytes = receipt.to_canonical_bytes()
+    receipt_sha256 = compute_receipt_sha256(receipt)
+
+    try:
+        priv_key = serialization.load_pem_private_key(priv_path.read_bytes(), password=None)
+    except (OSError, ValueError) as exc:
+        raise SignatureError(f"Failed to load private signing key '{safe_key_id}': {exc}") from exc
+
+    if not isinstance(priv_key, Ed25519PrivateKey):
+        raise SignatureError(f"Signing key '{safe_key_id}' is not an Ed25519 private key.")
+
+    sig_bytes = priv_key.sign(canonical_bytes)
+    envelope = SignatureEnvelope(
+        key_id=safe_key_id,
+        algorithm="ed25519",
+        receipt_sha256=receipt_sha256,
+        signature_b64=base64.b64encode(sig_bytes).decode("ascii"),
+        signed_at=datetime.now(tz=UTC).isoformat(),
+        signer_mode=signer_mode,  # type: ignore[arg-type]
+    )
+
+    sig_path = releases_root(output_dir) / safe_rel_id / "signature.json"
+    atomic_write_text(
+        sig_path,
+        json.dumps(envelope.model_dump(mode="python"), indent=2, sort_keys=True),
+    )
+    return envelope
+
+
+def verify_receipt_signature(
+    release_id: str,
+    *,
+    output_dir: Path | str | None = None,
+    public_key_pem: str | None = None,
+    keys_dir: Path | str | None = None,
+    trust_policy: TrustPolicy | None = None,
+    trust_policy_path: Path | str | None = None,
+) -> tuple[bool, bool, str]:
+    """Verify a release receipt's Ed25519 signature and check trust separately.
+
+    Returns:
+        ``(signature_valid, signature_trusted, explanation)``.
+    """
+    safe_rel_id = _validate_identifier(release_id, field_name="release_id")
+    rel_dir = releases_root(output_dir) / safe_rel_id
+    sig_path = rel_dir / "signature.json"
+    if not sig_path.is_file():
+        raise SignatureError(
+            f"Signature file not found for release '{safe_rel_id}': {sig_path}",
+            details={"release_id": safe_rel_id},
+        )
+
+    receipt = load_release_receipt(safe_rel_id, output_dir=output_dir)
+    canonical_bytes = receipt.to_canonical_bytes()
+    actual_receipt_sha = compute_receipt_sha256(receipt)
+
+    try:
+        envelope = SignatureEnvelope.model_validate_json(sig_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SignatureError(f"Corrupted signature.json: {exc}") from exc
+
+    if envelope.receipt_sha256 != actual_receipt_sha:
+        raise SignatureError(
+            "Signature receipt_sha256 does not match receipt canonical payload.",
+            details={
+                "expected": envelope.receipt_sha256,
+                "actual": actual_receipt_sha,
+            },
+        )
+
+    policy = (
+        trust_policy
+        if trust_policy is not None
+        else load_trust_policy(trust_policy_path=trust_policy_path)
+    )
+    trusted_entry = policy.trusted_keys.get(envelope.key_id)
+
+    resolved_pub_pem = public_key_pem
+    if resolved_pub_pem is None and trusted_entry is not None:
+        resolved_pub_pem = trusted_entry.public_key_pem
+    if resolved_pub_pem is None:
+        pub_path = default_keys_dir(keys_dir) / f"{envelope.key_id}.public.pem"
+        if pub_path.is_file():
+            resolved_pub_pem = pub_path.read_text(encoding="utf-8")
+
+    if resolved_pub_pem is None:
+        raise SignatureError(
+            f"Public verification key missing for key_id '{envelope.key_id}'.",
+            details={"key_id": envelope.key_id},
+        )
+
+    try:
+        pub_key = serialization.load_pem_public_key(resolved_pub_pem.encode("utf-8"))
+    except (ValueError, TypeError) as exc:
+        raise SignatureError(f"Invalid public key PEM: {exc}") from exc
+
+    if not isinstance(pub_key, Ed25519PublicKey):
+        raise SignatureError("Verification key is not an Ed25519 public key.")
+
+    try:
+        sig_bytes = base64.b64decode(envelope.signature_b64, validate=True)
+        pub_key.verify(sig_bytes, canonical_bytes)
+    except (InvalidSignature, ValueError) as exc:
+        raise SignatureError(
+            f"Invalid Ed25519 signature for release '{safe_rel_id}' (key_id={envelope.key_id}).",
+            details={"release_id": safe_rel_id, "key_id": envelope.key_id},
+        ) from exc
+
+    is_trusted = (
+        trusted_entry is not None
+        and trusted_entry.status == "active"
+        and trusted_entry.public_key_pem.strip() == resolved_pub_pem.strip()
+    )
+    trust_note = "trusted" if is_trusted else "UNTRUSTED (not active in TrustPolicy)"
+    return True, is_trusted, f"Valid Ed25519 signature by key '{envelope.key_id}' ({trust_note})."
+
+
+def check_receipt_signature_for_verification(
+    *,
+    sig_path: Path,
+    receipt_sha256: str,
+    trust_policy: TrustPolicy | None,
+    keys_dir: Path | str | None = None,
+) -> tuple[VerificationDetail, bool | None, bool | None]:
+    """Evaluate signature & trust policy during ``verify_release_receipt``."""
+    policy = trust_policy or TrustPolicy()
+    if not sig_path.is_file():
+        return (
+            VerificationDetail(
+                check_id="receipt_signature",
+                status="INCOMPLETE",
+                expected="signed signature.json",
+                actual="missing",
+                message="Receipt signature.json is missing while signature is required.",
+            ),
+            None,
+            None,
+        )
+
+    rel_dir = sig_path.parent
+    release_id = rel_dir.name
+    output_dir = rel_dir.parent
+    try:
+        sig_valid, sig_trusted, msg = verify_receipt_signature(
+            release_id,
+            output_dir=output_dir,
+            keys_dir=keys_dir,
+            trust_policy=policy,
+        )
+    except SignatureError as exc:
+        # Missing public key vs invalid signature: distinguish INCOMPLETE vs INVALID
+        if "Public verification key missing" in exc.message:
+            return (
+                VerificationDetail(
+                    check_id="receipt_signature",
+                    status="INCOMPLETE",
+                    expected=receipt_sha256,
+                    actual=None,
+                    message=exc.message,
+                ),
+                None,
+                False,
+            )
+        return (
+            VerificationDetail(
+                check_id="receipt_signature",
+                status="INVALID",
+                expected=receipt_sha256,
+                actual=None,
+                message=exc.message,
+            ),
+            False,
+            False,
+        )
+
+    if policy.require_signature and not sig_trusted:
+        return (
+            VerificationDetail(
+                check_id="receipt_signature",
+                status="INVALID",
+                expected="signature from active trusted key",
+                actual="valid signature from untrusted key",
+                message=f"Signature valid, but rejected by TrustPolicy: {msg}",
+            ),
+            sig_valid,
+            sig_trusted,
+        )
+
+    # Reject explicitly revoked keys even if require_signature=False
+    envelope = SignatureEnvelope.model_validate_json(sig_path.read_text(encoding="utf-8"))
+    trusted_entry = policy.trusted_keys.get(envelope.key_id)
+    if trusted_entry is not None and trusted_entry.status == "revoked":
+        return (
+            VerificationDetail(
+                check_id="receipt_signature",
+                status="INVALID",
+                expected="non-revoked key",
+                actual=f"revoked ({envelope.key_id})",
+                message=f"Signing key '{envelope.key_id}' has been revoked.",
+            ),
+            sig_valid,
+            False,
+        )
+
+    return (
+        VerificationDetail(
+            check_id="receipt_signature",
+            status="VALID",
+            expected=receipt_sha256,
+            actual=receipt_sha256,
+            message=msg,
+        ),
+        sig_valid,
+        sig_trusted,
+    )

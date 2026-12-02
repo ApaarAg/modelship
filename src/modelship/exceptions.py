@@ -50,6 +50,30 @@ class TrainingError(ModelShipError):
     """Raised when model training, checkpointing, or dataset loading fails."""
 
 
+class CandidateError(ModelShipError):
+    """Raised when candidate packaging or loading fails."""
+
+
+class QualityGateError(ModelShipError):
+    """Raised when quality-gate configuration or execution fails."""
+
+
+class ReleaseError(ModelShipError):
+    """Raised when release creation, verification, or state transition fails."""
+
+
+class SignatureError(ModelShipError):
+    """Raised when cryptographic key handling or signature verification fails."""
+
+
+class AttestationError(ModelShipError):
+    """Raised when external artifact attestation verification fails."""
+
+
+class AuthorizationError(ModelShipError):
+    """Raised when promotion or rollback authorization is invalid or denied."""
+
+
 class CLIError(ModelShipError):
     """Raised when a CLI command fails to execute."""
 

@@ -11,6 +11,7 @@
 - **Data Pipeline (Oxford-IIIT Pets):** Verified download & safe extraction, image inspection & quarantine, deterministic 65/15/20 stratified splitting with locked official `test` set, validation, and local DVC pipeline (`mship data ...`).
 - **Milestone 3 (Training Pipeline):** Manifest-backed `PetsManifestDataset`, ResNet18 training loop, Safetensors checkpoints, and MLflow 3 SQLite tracking (`mship train ...`).
 - **Milestone 4 (Custom PyTorch Experimentation):** Modular custom CNNs (`custom_cnn`, `deeper_cnn`, `bn_dropout_cnn`, `residual_cnn`, `resnet18`), optimizers/schedulers/augmentations, classification evaluation metrics, multi-run comparison, and CLI (`mship experiment ...`, `mship model summary`).
+- **Milestone 5 (Candidate Packaging & Quality Gates):** General-purpose candidate packaging, independent structured verification (`verification_report.json`), preprocessing consistency checks, independent `gate` dataset evaluation, configurable thresholds (`PASS`/`FAIL`/`INCOMPLETE`), Python SDK (`modelship`), and CLI (`mship candidate create|verify|evaluate|report|validate`).
 
 ## Documentation
 
@@ -18,6 +19,7 @@
 - [Data Pipeline Guide](docs/data_pipeline.md)
 - [Training Pipeline Guide](docs/training_pipeline.md)
 - [Experimentation Framework](docs/experiments.md)
+- [Candidates & Quality Gates](docs/candidates_and_gates.md)
 
 ## Quickstart (Windows PowerShell)
 
