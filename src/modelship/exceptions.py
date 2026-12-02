@@ -1,0 +1,60 @@
+"""Custom exception hierarchy for ModelShip."""
+
+from typing import Any
+
+
+class ModelShipError(Exception):
+    """Base exception for all ModelShip errors."""
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        self.message = message
+        self.details = details or {}
+        super().__init__(message)
+
+    def __str__(self) -> str:
+        if not self.details:
+            return self.message
+        formatted_details = ", ".join(f"{key}={value!r}" for key, value in self.details.items())
+        return f"{self.message} ({formatted_details})"
+
+
+class ConfigError(ModelShipError):
+    """Raised when configuration is missing, malformed, or fails validation."""
+
+
+class EnvironmentCheckError(ModelShipError):
+    """Raised when runtime environment prerequisites are not satisfied."""
+
+
+class ContractValidationError(ModelShipError):
+    """Raised when a ModelShip data contract fails schema or value validation."""
+
+
+class CanonicalJSONError(ModelShipError):
+    """Raised when a value cannot be serialized to ModelShip canonical JSON."""
+
+
+class ArtifactIntegrityError(ModelShipError):
+    """Raised when an artifact is missing, unreadable, or fails integrity verification."""
+
+
+class DataPipelineError(ModelShipError):
+    """Raised when dataset download, extraction, or preparation fails."""
+
+
+class DataValidationError(ModelShipError):
+    """Raised when dataset inspection or validation detects critical integrity failures."""
+
+
+class CLIError(ModelShipError):
+    """Raised when a CLI command fails to execute."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: int = 1,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.exit_code = exit_code
+        super().__init__(message, details=details)

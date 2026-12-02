@@ -1,0 +1,4 @@
+data:
+  seed: 42
+  expected_classes: 37
+  max_imbalance_ratio: 5.0

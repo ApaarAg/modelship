@@ -1,0 +1,92 @@
+schema: '2.0'
+stages:
+  pull:
+    cmd: mship data pull --no-progress
+    deps:
+    - path: src/modelship/data/download.py
+      hash: md5
+      md5: 3c2e2d6c1b302c19b457ede108b90189
+      size: 11274
+    - path: src/modelship/data/sources.py
+      hash: md5
+      md5: 82bce97e0584a6edbd71d21168c7d417
+      size: 1199
+    outs:
+    - path: .modelship/data/pets/extracted
+      hash: md5
+      md5: f24efadffa0d858ad2f599e2fb934b36.dir
+      size: 821045236
+      nfiles: 25864
+    - path: .modelship/data/pets/raw
+      hash: md5
+      md5: 4be61589bf5339c6b6b7b2fc36306d09.dir
+      size: 811092049
+      nfiles: 2
+  inspect:
+    cmd: mship data inspect
+    deps:
+    - path: .modelship/data/pets/extracted
+      hash: md5
+      md5: f24efadffa0d858ad2f599e2fb934b36.dir
+      size: 821045236
+      nfiles: 25864
+    - path: src/modelship/data/inspect.py
+      hash: md5
+      md5: 11106d361b64b37aba7894dcdeef3b95
+      size: 8870
+    outs:
+    - path: .modelship/data/pets/reports/inspection.json
+      hash: md5
+      md5: 3d18925884c8529f7ff90fafd3fe6fd1
+      size: 2777
+  split:
+    cmd: mship data split --seed 42
+    deps:
+    - path: .modelship/data/pets/extracted
+      hash: md5
+      md5: f24efadffa0d858ad2f599e2fb934b36.dir
+      size: 821045236
+      nfiles: 25864
+    - path: .modelship/data/pets/reports/inspection.json
+      hash: md5
+      md5: 3d18925884c8529f7ff90fafd3fe6fd1
+      size: 2777
+    - path: src/modelship/data/split.py
+      hash: md5
+      md5: bfb27443739f67532efdec762c80a3d2
+      size: 6774
+    params:
+      params.yaml:
+        data.seed: 42
+    outs:
+    - path: .modelship/data/pets/splits
+      hash: md5
+      md5: d72cd14b6f663ca5c2da1a1058044492.dir
+      size: 1759828
+      nfiles: 5
+  validate:
+    cmd: mship data validate --expected-classes 37 --max-imbalance 5.0
+    deps:
+    - path: .modelship/data/pets/extracted
+      hash: md5
+      md5: f24efadffa0d858ad2f599e2fb934b36.dir
+      size: 821045236
+      nfiles: 25864
+    - path: .modelship/data/pets/splits
+      hash: md5
+      md5: d72cd14b6f663ca5c2da1a1058044492.dir
+      size: 1759828
+      nfiles: 5
+    - path: src/modelship/data/validate.py
+      hash: md5
+      md5: 94e42a515d25cb3193a911c9a9ee1134
+      size: 7116
+    params:
+      params.yaml:
+        data.expected_classes: 37
+        data.max_imbalance_ratio: 5.0
+    outs:
+    - path: .modelship/data/pets/reports/validation.json
+      hash: md5
+      md5: 57fceb0ea3ec11fc5aee4a3089a24f0d
+      size: 284

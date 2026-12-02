@@ -1,0 +1,45 @@
+stages:
+  pull:
+    cmd: mship data pull --no-progress
+    deps:
+      - src/modelship/data/sources.py
+      - src/modelship/data/download.py
+    outs:
+      - .modelship/data/pets/raw:
+          persist: true
+      - .modelship/data/pets/extracted:
+          persist: true
+
+  inspect:
+    cmd: mship data inspect
+    deps:
+      - .modelship/data/pets/extracted
+      - src/modelship/data/inspect.py
+    outs:
+      - .modelship/data/pets/reports/inspection.json:
+          cache: false
+
+  split:
+    cmd: mship data split --seed ${data.seed}
+    params:
+      - data.seed
+    deps:
+      - .modelship/data/pets/extracted
+      - .modelship/data/pets/reports/inspection.json
+      - src/modelship/data/split.py
+    outs:
+      - .modelship/data/pets/splits:
+          cache: false
+
+  validate:
+    cmd: mship data validate --expected-classes ${data.expected_classes} --max-imbalance ${data.max_imbalance_ratio}
+    params:
+      - data.expected_classes
+      - data.max_imbalance_ratio
+    deps:
+      - .modelship/data/pets/extracted
+      - .modelship/data/pets/splits
+      - src/modelship/data/validate.py
+    outs:
+      - .modelship/data/pets/reports/validation.json:
+          cache: false
