@@ -48,6 +48,22 @@ class AttestationProvider(Protocol):
         """Verify provenance attestation for ``subject_path`` against ``policy``."""
 
 
+def _normalize_repo_slug(repo_value: str) -> str:
+    cleaned = repo_value.strip().rstrip("/")
+    for prefix in ("https://github.com/", "http://github.com/", "github.com/"):
+        if cleaned.lower().startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    return cleaned.strip("/").lower()
+
+
+def _workflow_matches(expected: str, actual_ref: str) -> bool:
+    exp = expected.strip().lstrip("/").lower()
+    raw = actual_ref.strip().lower()
+    ref_no_tag = raw.split("@", 1)[0]
+    return ref_no_tag == exp or ref_no_tag.endswith(f"/{exp}")
+
+
 def _parse_gh_attestation_json(
     payload: Any,
     *,
@@ -72,30 +88,44 @@ def _parse_gh_attestation_json(
 
         cert = vr.get("signature", {}).get("certificate", {})
         cert_repo = cert.get("sourceRepositoryURI") or cert.get("repository")
+        cert_owner = cert.get("sourceRepositoryOwnerURI") or cert.get("repositoryOwner")
         cert_workflow = cert.get("workflowRef") or cert.get("jobWorkflowRef")
 
-        if (
-            policy.expected_repository
-            and cert_repo
-            and not str(cert_repo).rstrip("/").endswith(policy.expected_repository)
+        if policy.expected_repository and (
+            not cert_repo
+            or _normalize_repo_slug(str(cert_repo))
+            != _normalize_repo_slug(policy.expected_repository)
         ):
             return (
                 False,
-                str(cert_repo),
+                str(cert_repo) if cert_repo else None,
                 str(cert_workflow) if cert_workflow else None,
                 f"Attestation repository mismatch: expected '{policy.expected_repository}', "
                 f"got '{cert_repo}'.",
             )
 
-        if (
-            policy.expected_workflow
-            and cert_workflow
-            and policy.expected_workflow not in str(cert_workflow)
+        if policy.expected_owner:
+            resolved_owner = (
+                _normalize_repo_slug(str(cert_owner))
+                if cert_owner
+                else (_normalize_repo_slug(str(cert_repo)).split("/", 1)[0] if cert_repo else "")
+            )
+            if not resolved_owner or resolved_owner != policy.expected_owner.strip().lower():
+                return (
+                    False,
+                    str(cert_repo) if cert_repo else None,
+                    str(cert_workflow) if cert_workflow else None,
+                    f"Attestation owner mismatch: expected '{policy.expected_owner}', "
+                    f"got '{resolved_owner or None}'.",
+                )
+
+        if policy.expected_workflow and (
+            not cert_workflow or not _workflow_matches(policy.expected_workflow, str(cert_workflow))
         ):
             return (
                 False,
                 str(cert_repo) if cert_repo else None,
-                str(cert_workflow),
+                str(cert_workflow) if cert_workflow else None,
                 f"Attestation workflow mismatch: expected '{policy.expected_workflow}', "
                 f"got '{cert_workflow}'.",
             )
@@ -317,6 +347,38 @@ def check_attestation_for_verification(
             "INVALID",
         )
 
+    if not policy_obj.allow_cached_attestation:
+        bundle = Path(evidence.bundle_path) if evidence.bundle_path else None
+        if bundle is None or not bundle.is_file():
+            return (
+                VerificationDetail(
+                    check_id="external_attestation",
+                    status="INVALID",
+                    expected="live provider or offline Sigstore bundle",
+                    actual="cached attestation.json only",
+                    message=(
+                        "TrustPolicy disallows trusting cached attestation.json without live "
+                        "AttestationProvider verification or an attached Sigstore bundle."
+                    ),
+                ),
+                "INVALID",
+            )
+        live_ev = GitHubCLIAttestationProvider().verify_subject(
+            subject_path=receipt_path,
+            subject_sha256=receipt_sha256,
+            policy=att_policy.model_copy(update={"bundle_path": bundle}),
+        )
+        return (
+            VerificationDetail(
+                check_id="external_attestation",
+                status=live_ev.status,
+                expected=f"{att_policy.expected_repository or 'any'} ({receipt_sha256[:12]})",
+                actual=live_ev.subject_sha256,
+                message=live_ev.message,
+            ),
+            live_ev.status,
+        )
+
     if evidence.subject_sha256 not in (receipt_sha256, artifact_sha256):
         return (
             VerificationDetail(
@@ -329,7 +391,11 @@ def check_attestation_for_verification(
             "INVALID",
         )
 
-    if policy_obj.attestation_repo and evidence.repository != policy_obj.attestation_repo:
+    if policy_obj.attestation_repo and (
+        not evidence.repository
+        or _normalize_repo_slug(evidence.repository)
+        != _normalize_repo_slug(policy_obj.attestation_repo)
+    ):
         return (
             VerificationDetail(
                 check_id="external_attestation",
@@ -341,7 +407,10 @@ def check_attestation_for_verification(
             "INVALID",
         )
 
-    if policy_obj.attestation_workflow and evidence.workflow != policy_obj.attestation_workflow:
+    if policy_obj.attestation_workflow and (
+        not evidence.workflow
+        or not _workflow_matches(policy_obj.attestation_workflow, evidence.workflow)
+    ):
         return (
             VerificationDetail(
                 check_id="external_attestation",

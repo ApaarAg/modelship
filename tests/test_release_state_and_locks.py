@@ -2,12 +2,13 @@
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from modelship.exceptions import ReleaseError
-from modelship.receipts.authorization import activate_release
+from modelship.exceptions import ModelShipError, ReleaseError
+from modelship.receipts.authorization import activate_release, authorize_promotion
 from modelship.receipts.lifecycle import (
     create_release,
     get_active_release,
@@ -85,3 +86,50 @@ def test_atomic_write_and_concurrent_file_lock_safety(tmp_path: Path) -> None:
     final = json.loads(target.read_text(encoding="utf-8"))
     assert final["count"] == 40
     assert load_release.__name__ == "load_release"
+
+
+def test_concurrent_promotion_and_activation_under_lock(tmp_path: Path) -> None:
+    cand_a = _make_evaluated_candidate(tmp_path, candidate_id="cand-conc-a")
+    cand_b = _make_evaluated_candidate(tmp_path, candidate_id="cand-conc-b")
+    releases_dir = tmp_path / "releases"
+
+    rel_a = create_release(
+        cand_a,
+        release_version="1.0.0",
+        output_dir=releases_dir,
+        created_at="2026-12-02T10:00:00+00:00",
+    )
+    rel_b = create_release(
+        cand_b,
+        release_version="1.0.1",
+        output_dir=releases_dir,
+        created_at="2026-12-02T10:00:00+00:00",
+    )
+    verify_release(rel_a.release_id, output_dir=releases_dir)
+    verify_release(rel_b.release_id, output_dir=releases_dir)
+
+    def _promote(rel_id: str) -> str:
+        try:
+            promo = authorize_promotion(
+                rel_id,
+                target_environment="staging",
+                reason="Concurrent rollout",
+                confirm=True,
+                activate=True,
+                output_dir=releases_dir,
+            )
+            return f"ok:{promo.release_id}"
+        except ModelShipError as exc:
+            return f"err:{exc}"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(_promote, [rel_a.release_id, rel_b.release_id]))
+
+    assert all(r.startswith("ok:") for r in results)
+    active_ptr = get_active_release("staging", output_dir=releases_dir)
+    assert active_ptr is not None
+    active_id = active_ptr["active_release_id"]
+    assert active_id in (rel_a.release_id, rel_b.release_id)
+    other_id = rel_b.release_id if active_id == rel_a.release_id else rel_a.release_id
+    assert load_release(active_id, output_dir=releases_dir).status == "ACTIVE"
+    assert load_release(other_id, output_dir=releases_dir).status == "SUPERSEDED"

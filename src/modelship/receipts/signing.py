@@ -1,9 +1,12 @@
 """Ed25519 cryptographic signing, key management, and trust policy verification."""
 
 import base64
+import getpass
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,7 +32,28 @@ from modelship.receipts.models import (
     TrustPolicy,
     VerificationDetail,
 )
-from modelship.receipts.store import atomic_write_text, releases_root
+from modelship.receipts.store import atomic_write_text, exclusive_file_lock, releases_root
+
+
+def _harden_private_key_permissions(priv_path: Path) -> None:
+    """Restrict private-key file permissions on POSIX and best-effort via NTFS ACLs on Windows."""
+    if sys.platform != "win32":
+        os.chmod(priv_path, 0o600)
+        return
+
+    icacls_bin = shutil.which("icacls")
+    if icacls_bin is None:
+        return
+
+    username = os.environ.get("USERNAME") or getpass.getuser()
+    domain = os.environ.get("USERDOMAIN")
+    principal = f"{domain}\\{username}" if domain else username
+    subprocess.run(
+        [icacls_bin, str(priv_path), "/inheritance:r", "/grant:r", f"{principal}:(F)"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def default_keys_dir(keys_dir: Path | str | None = None) -> Path:
@@ -111,8 +135,7 @@ def generate_signing_keypair(
 
     root.mkdir(parents=True, exist_ok=True)
     atomic_write_text(priv_path, priv_pem)
-    if sys.platform != "win32":
-        os.chmod(priv_path, 0o600)
+    _harden_private_key_permissions(priv_path)
     atomic_write_text(pub_path, pub_pem)
 
     meta = KeyMetadata(
@@ -151,12 +174,14 @@ def trust_public_key(
     trust_policy_path: Path | str | None = None,
 ) -> TrustPolicy:
     """Add or activate a public key in ``TrustPolicy``."""
-    policy = load_trust_policy(trust_policy_path=trust_policy_path)
-    updated_keys = dict(policy.trusted_keys)
-    updated_keys[key_meta.key_id] = key_meta.model_copy(update={"status": "active"})
-    new_policy = policy.model_copy(update={"trusted_keys": updated_keys})
-    save_trust_policy(new_policy, trust_policy_path=trust_policy_path)
-    return new_policy
+    lock_path = default_trust_policy_path(trust_policy_path).parent / ".trust.lock"
+    with exclusive_file_lock(lock_path):
+        policy = load_trust_policy(trust_policy_path=trust_policy_path)
+        updated_keys = dict(policy.trusted_keys)
+        updated_keys[key_meta.key_id] = key_meta.model_copy(update={"status": "active"})
+        new_policy = policy.model_copy(update={"trusted_keys": updated_keys})
+        save_trust_policy(new_policy, trust_policy_path=trust_policy_path)
+        return new_policy
 
 
 def set_key_status(
@@ -171,22 +196,33 @@ def set_key_status(
     if status not in ("active", "retired", "revoked"):
         raise SignatureError(f"Invalid key status: {status!r}")
 
-    policy = load_trust_policy(trust_policy_path=trust_policy_path)
-    updated_keys = dict(policy.trusted_keys)
-    if safe_key_id in updated_keys:
-        updated_keys[safe_key_id] = updated_keys[safe_key_id].model_copy(update={"status": status})
-        policy = policy.model_copy(update={"trusted_keys": updated_keys})
-        save_trust_policy(policy, trust_policy_path=trust_policy_path)
-
+    lock_path = default_trust_policy_path(trust_policy_path).parent / ".trust.lock"
     meta_path = default_keys_dir(keys_dir) / f"{safe_key_id}.meta.json"
-    if meta_path.is_file():
-        meta = KeyMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
-        updated_meta = meta.model_copy(update={"status": status})
-        atomic_write_text(
-            meta_path,
-            json.dumps(updated_meta.model_dump(mode="python"), indent=2, sort_keys=True),
-        )
-    return policy
+    with exclusive_file_lock(lock_path):
+        local_meta: KeyMetadata | None = None
+        if meta_path.is_file():
+            local_meta = KeyMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
+            updated_meta = local_meta.model_copy(update={"status": status})
+            atomic_write_text(
+                meta_path,
+                json.dumps(updated_meta.model_dump(mode="python"), indent=2, sort_keys=True),
+            )
+            local_meta = updated_meta
+
+        policy = load_trust_policy(trust_policy_path=trust_policy_path)
+        updated_keys = dict(policy.trusted_keys)
+        if safe_key_id in updated_keys:
+            updated_keys[safe_key_id] = updated_keys[safe_key_id].model_copy(
+                update={"status": status}
+            )
+            policy = policy.model_copy(update={"trusted_keys": updated_keys})
+            save_trust_policy(policy, trust_policy_path=trust_policy_path)
+        elif local_meta is not None and status in ("revoked", "retired"):
+            # Record tombstone in TrustPolicy so revoked/retired untrusted keys are also blocked.
+            updated_keys[safe_key_id] = local_meta
+            policy = policy.model_copy(update={"trusted_keys": updated_keys})
+            save_trust_policy(policy, trust_policy_path=trust_policy_path)
+        return policy
 
 
 def verify_keypair_integrity(
@@ -253,12 +289,22 @@ def sign_receipt(
     if signer_mode not in ("local", "ci"):
         raise SignatureError(f"Invalid signer_mode: {signer_mode!r}")
 
-    priv_path = default_keys_dir(keys_dir) / f"{safe_key_id}.private.pem"
+    keys_root = default_keys_dir(keys_dir)
+    priv_path = keys_root / f"{safe_key_id}.private.pem"
     if not priv_path.is_file():
         raise SignatureError(
             f"Private signing key not found for key_id '{safe_key_id}'.",
             details={"key_id": safe_key_id},
         )
+
+    meta_path = keys_root / f"{safe_key_id}.meta.json"
+    if meta_path.is_file():
+        meta = KeyMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
+        if meta.status in ("revoked", "retired"):
+            raise SignatureError(
+                f"Cannot sign with {meta.status} signing key '{safe_key_id}'.",
+                details={"key_id": safe_key_id, "status": meta.status},
+            )
 
     receipt = load_release_receipt(safe_rel_id, output_dir=output_dir)
     canonical_bytes = receipt.to_canonical_bytes()
@@ -449,17 +495,24 @@ def check_receipt_signature_for_verification(
             sig_trusted,
         )
 
-    # Reject explicitly revoked keys even if require_signature=False
+    # Reject explicitly revoked/retired keys even if require_signature=False
     envelope = SignatureEnvelope.model_validate_json(sig_path.read_text(encoding="utf-8"))
     trusted_entry = policy.trusted_keys.get(envelope.key_id)
-    if trusted_entry is not None and trusted_entry.status == "revoked":
+    effective_status = trusted_entry.status if trusted_entry is not None else None
+    if effective_status is None:
+        local_meta_path = default_keys_dir(keys_dir) / f"{envelope.key_id}.meta.json"
+        if local_meta_path.is_file():
+            effective_status = KeyMetadata.model_validate_json(
+                local_meta_path.read_text(encoding="utf-8")
+            ).status
+    if effective_status in ("revoked", "retired"):
         return (
             VerificationDetail(
                 check_id="receipt_signature",
                 status="INVALID",
-                expected="non-revoked key",
-                actual=f"revoked ({envelope.key_id})",
-                message=f"Signing key '{envelope.key_id}' has been revoked.",
+                expected="active signing key",
+                actual=f"{effective_status} ({envelope.key_id})",
+                message=f"Signing key '{envelope.key_id}' has status '{effective_status}'.",
             ),
             sig_valid,
             False,

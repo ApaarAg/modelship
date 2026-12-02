@@ -53,6 +53,13 @@ def _resolve_actors(
     return req, app_actor, exec_actor, False, policy.require_distinct_approver
 
 
+def _parse_utc_timestamp(raw: str) -> datetime:
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 def _ensure_not_older_than_active(
     candidate_release: ReleaseRecord,
     current_active_id: str | None,
@@ -67,7 +74,9 @@ def _ensure_not_older_than_active(
             details={"release_id": candidate_release.release_id},
         )
     current_active = load_release(current_active_id, output_dir=output_dir)
-    if candidate_release.created_at < current_active.created_at:
+    if _parse_utc_timestamp(candidate_release.created_at) < _parse_utc_timestamp(
+        current_active.created_at
+    ):
         raise AuthorizationError(
             f"Older release '{candidate_release.release_id}' ({candidate_release.created_at}) "
             f"cannot replace newer active release '{current_active.release_id}' "

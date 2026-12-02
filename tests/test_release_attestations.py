@@ -155,3 +155,88 @@ def test_attestation_missing_gh_and_policy_enforcement(
     )
     assert res_ok.status == "VALID"
     assert res_ok.attestation_status == "VALID"
+
+    # Strict live/bundle mode rejects cached attestation.json when no bundle or live provider exists
+    strict_live = trust_req.model_copy(update={"allow_cached_attestation": False})
+    res_cached_blocked = verify_release_receipt(
+        rec.release_id,
+        output_dir=releases_dir,
+        trust_policy=strict_live,
+    )
+    assert res_cached_blocked.status == "INVALID"
+    assert res_cached_blocked.attestation_status == "INVALID"
+
+
+def test_attestation_rejects_prefix_spoofed_repo_and_missing_cert_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cand_dir = _make_evaluated_candidate(tmp_path, candidate_id="cand-att-spoof")
+    releases_dir = tmp_path / "releases"
+    rec = create_release(cand_dir, release_version="1.0.0", output_dir=releases_dir)
+    receipt_path = releases_dir / rec.release_id / "receipt.json"
+
+    monkeypatch.setattr("shutil.which", lambda name: "gh")
+    spoof_json = json.dumps(
+        [
+            {
+                "verificationResult": {
+                    "statement": {
+                        "subject": [{"digest": {"sha256": rec.receipt_sha256}}],
+                    },
+                    "signature": {
+                        "certificate": {
+                            "sourceRepositoryURI": "https://github.com/evil-ApaarAg/modelship",
+                            "workflowRef": (
+                                "evil-ApaarAg/modelship/.github/workflows/release.yml@refs/heads/main"
+                            ),
+                        }
+                    },
+                }
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 0, stdout=spoof_json, stderr=""
+        ),
+    )
+
+    provider = GitHubCLIAttestationProvider()
+    policy = AttestationPolicy(
+        required=True,
+        expected_repository="ApaarAg/modelship",
+        expected_workflow=".github/workflows/release.yml",
+    )
+    spoof_ev = provider.verify_subject(
+        subject_path=receipt_path,
+        subject_sha256=rec.receipt_sha256,
+        policy=policy,
+    )
+    assert spoof_ev.status == "INVALID"
+    assert "repository mismatch" in spoof_ev.message
+
+    # Missing certificate repo/workflow must also fail when expected_repository/workflow is set
+    missing_cert_json = json.dumps(
+        [
+            {
+                "verificationResult": {
+                    "statement": {"subject": [{"digest": {"sha256": rec.receipt_sha256}}]},
+                    "signature": {"certificate": {}},
+                }
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 0, stdout=missing_cert_json, stderr=""
+        ),
+    )
+    missing_cert_ev = provider.verify_subject(
+        subject_path=receipt_path,
+        subject_sha256=rec.receipt_sha256,
+        policy=policy,
+    )
+    assert missing_cert_ev.status == "INVALID"

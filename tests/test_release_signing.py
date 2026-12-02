@@ -133,3 +133,37 @@ def test_tampered_payload_wrong_key_missing_key_and_revoked_key(tmp_path: Path) 
         trust_policy=revoked_policy,
     )
     assert res_revoked.status == "INVALID"
+
+    # Cannot sign with a revoked key
+    with pytest.raises(SignatureError, match="Cannot sign with revoked"):
+        sign_receipt(rec.release_id, key_id=key1.key_id, keys_dir=keys_dir, output_dir=releases_dir)
+
+    # Retiring an untrusted key creates a tombstone and rejects signatures (require_signature=False)
+    untrusted_sig_cand = _make_evaluated_candidate(tmp_path, candidate_id="cand-retire")
+    rec_untrusted = create_release(
+        untrusted_sig_cand,
+        release_version="1.0.1",
+        release_id="rel-retire-check",
+        output_dir=releases_dir,
+    )
+    sign_receipt(
+        rec_untrusted.release_id,
+        key_id=key2.key_id,
+        keys_dir=keys_dir,
+        output_dir=releases_dir,
+    )
+    retired_policy = set_key_status(
+        key2.key_id,
+        "retired",
+        keys_dir=keys_dir,
+        trust_policy_path=trust_path,
+    )
+    assert (
+        verify_release_receipt(
+            rec_untrusted.release_id,
+            output_dir=releases_dir,
+            trust_policy=retired_policy,
+            keys_dir=keys_dir,
+        ).status
+        == "INVALID"
+    )

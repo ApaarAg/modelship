@@ -121,6 +121,7 @@ class TrustPolicy(BaseModel):
     require_signature: bool = False
     trusted_keys: dict[str, KeyMetadata] = Field(default_factory=dict)
     require_attestation: bool = False
+    allow_cached_attestation: bool = True
     attestation_repo: str | None = None
     attestation_owner: str | None = None
     attestation_workflow: str | None = None
