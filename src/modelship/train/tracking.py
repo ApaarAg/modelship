@@ -1,5 +1,6 @@
 """MLflow 3 experiment tracking integration (tracking only, no Registry)."""
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +24,14 @@ class MLflowTracker:
         self._mlflow: Any = None
         self._active_run: Any = None
 
-    def start(self, *, split_manifest_digests: dict[str, str]) -> None:
-        """Start an MLflow run and log hyperparameters and dataset metadata."""
+    def start(
+        self,
+        *,
+        split_manifest_digests: dict[str, str],
+        model_summary: dict[str, Any] | None = None,
+        preprocess_spec_sha256: str | None = None,
+    ) -> None:
+        """Start an MLflow run and log architecture, hyperparameters, and dataset metadata."""
         if not self.enabled:
             return
 
@@ -35,7 +42,11 @@ class MLflowTracker:
             self.tracking_uri = (
                 self.config.mlflow_tracking_uri or app_cfg.resolved_mlflow_tracking_uri
             )
-            experiment_name = self.config.mlflow_experiment_name or app_cfg.mlflow_experiment_name
+            experiment_name = (
+                self.config.mlflow_experiment_name
+                or self.config.experiment_name
+                or app_cfg.mlflow_experiment_name
+            )
 
             mlflow.set_tracking_uri(self.tracking_uri)
             mlflow.set_experiment(experiment_name)
@@ -44,22 +55,45 @@ class MLflowTracker:
             self.run_id = self._active_run.info.run_id
             self.available = True
 
-            mlflow.log_params(
-                {
-                    "epochs": self.config.epochs,
-                    "batch_size": self.config.batch_size,
-                    "learning_rate": self.config.learning_rate,
-                    "weight_decay": self.config.weight_decay,
-                    "seed": self.config.seed,
-                    "device": self.config.device,
-                    "num_workers": self.config.num_workers,
-                    "early_stopping_patience": self.config.early_stopping_patience,
-                    "use_amp": self.config.use_amp,
-                    "pretrained": self.config.pretrained,
-                    "num_classes": self.config.num_classes,
-                    **{f"manifest_{k}_sha256": v for k, v in split_manifest_digests.items()},
-                }
-            )
+            params: dict[str, Any] = {
+                "architecture": self.config.architecture,
+                "pretrained": self.config.resolved_pretrained,
+                "base_channels": self.config.base_channels,
+                "num_blocks": self.config.num_blocks,
+                "blocks_per_stage": self.config.blocks_per_stage,
+                "stage_channels": (
+                    ",".join(str(c) for c in self.config.stage_channels)
+                    if self.config.stage_channels
+                    else "auto"
+                ),
+                "activation": self.config.activation,
+                "norm": self.config.norm,
+                "pool_type": self.config.pool_type,
+                "dropout": self.config.dropout,
+                "optimizer": self.config.optimizer,
+                "scheduler": self.config.scheduler,
+                "augmentation": self.config.augmentation,
+                "epochs": self.config.epochs,
+                "batch_size": self.config.batch_size,
+                "learning_rate": self.config.learning_rate,
+                "weight_decay": self.config.weight_decay,
+                "momentum": self.config.momentum,
+                "seed": self.config.seed,
+                "device": self.config.device,
+                "num_workers": self.config.num_workers,
+                "early_stopping_patience": self.config.early_stopping_patience,
+                "use_amp": self.config.use_amp,
+                "num_classes": self.config.num_classes,
+                **{f"manifest_{k}_sha256": v for k, v in split_manifest_digests.items()},
+            }
+            if preprocess_spec_sha256 is not None:
+                params["preprocess_spec_sha256"] = preprocess_spec_sha256
+            if model_summary is not None:
+                params["total_params"] = model_summary.get("total_params")
+                params["trainable_params"] = model_summary.get("trainable_params")
+                params["approx_size_mb"] = model_summary.get("approx_size_mb")
+
+            mlflow.log_params(params)
         except Exception as exc:  # noqa: BLE001 - intentional graceful fallback
             self.available = False
             self.warning = f"MLflow tracking unavailable; continuing without tracking: {exc}"
@@ -81,8 +115,9 @@ class MLflowTracker:
         *,
         summary_metrics: dict[str, float],
         best_checkpoint_path: Path,
+        extra_artifacts: Sequence[Path] = (),
     ) -> dict[str, Any]:
-        """Log final summary metrics + best checkpoint artifact and close the run."""
+        """Log final summary metrics + artifacts and close the MLflow run."""
         if self.available and self._mlflow is not None:
             try:
                 self._mlflow.log_metrics(summary_metrics)
@@ -91,6 +126,9 @@ class MLflowTracker:
                         str(best_checkpoint_path),
                         artifact_path="checkpoints",
                     )
+                for artifact_file in extra_artifacts:
+                    if artifact_file.is_file():
+                        self._mlflow.log_artifact(str(artifact_file), artifact_path="metadata")
             except Exception as exc:  # noqa: BLE001
                 self.available = False
                 self.warning = f"MLflow artifact logging failed: {exc}"

@@ -1,11 +1,14 @@
 """ResNet18 model builder and device resolution for Oxford-IIIT Pets."""
 
+from typing import Literal
+
 import torch
 import torch.nn as nn
 from torchvision.models import ResNet18_Weights, resnet18
 
 from modelship.exceptions import TrainingError
-from modelship.train.config import DeviceOption
+
+DeviceOption = Literal["auto", "cpu", "cuda"]
 
 
 def resolve_device(device: DeviceOption = "auto") -> torch.device:

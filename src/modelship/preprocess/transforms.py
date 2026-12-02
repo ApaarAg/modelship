@@ -1,12 +1,15 @@
 """Image preprocessing transforms and contract specifications for Oxford-IIIT Pets."""
 
 from pathlib import Path
+from typing import Literal
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 from torchvision import transforms
 
 from modelship.contracts.models import PreprocessSpec, PreprocessStep
 from modelship.exceptions import TrainingError
+
+AugmentationLevel = Literal["none", "standard", "strong"]
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -38,16 +41,39 @@ def load_rgb_image(path: Path | str) -> Image.Image:
         ) from exc
 
 
-def build_train_transforms() -> transforms.Compose:
-    """Build deterministic-pipeline training transforms with augmentation."""
-    return transforms.Compose(
-        [
-            transforms.RandomResizedCrop(CROP_SIZE, scale=(0.8, 1.0)),
-            transforms.RandomHorizontalFlip(p=0.5),
-            transforms.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.05),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-        ]
+def build_train_transforms(
+    augmentation: AugmentationLevel = "standard",
+) -> transforms.Compose:
+    """Build training transforms with configurable augmentation strength."""
+    if augmentation == "none":
+        return build_eval_transforms()
+
+    if augmentation == "standard":
+        return transforms.Compose(
+            [
+                transforms.RandomResizedCrop(CROP_SIZE, scale=(0.8, 1.0)),
+                transforms.RandomHorizontalFlip(p=0.5),
+                transforms.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.05),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+            ]
+        )
+
+    if augmentation == "strong":
+        return transforms.Compose(
+            [
+                transforms.RandomResizedCrop(CROP_SIZE, scale=(0.6, 1.0)),
+                transforms.RandomHorizontalFlip(p=0.5),
+                transforms.RandomRotation(degrees=15),
+                transforms.ColorJitter(brightness=0.25, contrast=0.25, saturation=0.25, hue=0.08),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+            ]
+        )
+
+    raise TrainingError(
+        f"Unsupported augmentation level: {augmentation!r}",
+        details={"augmentation": augmentation},
     )
 
 
@@ -63,7 +89,9 @@ def build_eval_transforms() -> transforms.Compose:
     )
 
 
-def build_preprocess_spec() -> PreprocessSpec:
+def build_preprocess_spec(
+    augmentation: AugmentationLevel = "standard",
+) -> PreprocessSpec:
     """Build a canonical-JSON-safe ``PreprocessSpec`` contract for inference/packaging."""
     return PreprocessSpec(
         pipeline_name="pets-resnet18-imagenet-224",
@@ -87,6 +115,11 @@ def build_preprocess_spec() -> PreprocessSpec:
                 name="imagenet_normalize",
                 kind="normalize",
                 params={"preset": "IMAGENET1K_V1", "rescale_0_1": True},
+            ),
+            PreprocessStep(
+                name="train_augmentation",
+                kind="augmentation",
+                params={"level": augmentation},
             ),
         ],
     )

@@ -18,7 +18,7 @@ from modelship.train.checkpoint import load_checkpoint_safetensors, save_checkpo
 from modelship.train.config import TrainingConfig
 from modelship.train.model import build_resnet18_classifier, resolve_device
 from modelship.train.reproducibility import set_seed
-from modelship.train.trainer import train_pets_model
+from modelship.train.trainer import train_model, train_pets_model
 from tests.test_data_split_validate import _create_synthetic_pets_for_split
 
 
@@ -238,4 +238,61 @@ def test_training_with_mocked_mlflow_end_to_end(
     )
     assert summary["mlflow"]["available"] is True
     assert summary["mlflow"]["run_id"] == "mlflow-e2e"
-    fake_mlflow.log_artifact.assert_called_once()
+    fake_mlflow.log_artifact.assert_any_call(
+        str(run_dir / "checkpoints" / "best.safetensors"),
+        artifact_path="checkpoints",
+    )
+    fake_mlflow.log_artifact.assert_any_call(
+        str(run_dir / "preprocess_spec.json"),
+        artifact_path="metadata",
+    )
+
+
+def test_train_model_supports_arbitrary_nn_module_and_dataset(tmp_path: Path) -> None:
+    class TinyGrayscaleNet(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.net = torch.nn.Sequential(
+                torch.nn.Conv2d(1, 8, kernel_size=3, padding=1),
+                torch.nn.ReLU(),
+                torch.nn.AdaptiveAvgPool2d((1, 1)),
+                torch.nn.Flatten(),
+                torch.nn.Linear(8, 4),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.net(x)
+
+    train_x = torch.randn(12, 1, 32, 32)
+    train_y = torch.tensor([i % 4 for i in range(12)], dtype=torch.long)
+    val_x = torch.randn(8, 1, 32, 32)
+    val_y = torch.tensor([i % 4 for i in range(8)], dtype=torch.long)
+
+    run_dir = tmp_path / "custom_injected_run"
+    summary = train_model(
+        TrainingConfig(
+            run_dir=run_dir,
+            model_name="tiny-grayscale-net",
+            num_classes=4,
+            in_channels=1,
+            input_height=32,
+            input_width=32,
+            epochs=2,
+            batch_size=4,
+            device="cpu",
+            use_amp=False,
+            enable_mlflow=False,
+        ),
+        model=TinyGrayscaleNet(),
+        train_dataset=torch.utils.data.TensorDataset(train_x, train_y),
+        val_dataset=torch.utils.data.TensorDataset(val_x, val_y),
+        class_names=["alpha", "beta", "gamma", "delta"],
+    )
+
+    assert summary["architecture"] == "tiny-grayscale-net"
+    assert summary["num_classes"] == 4
+    model_meta = ModelMetadata.from_json((run_dir / "model_metadata.json").read_bytes())
+    assert model_meta.name == "tiny-grayscale-net"
+    assert model_meta.io_spec.inputs[0].shape == [-1, 1, 32, 32]
+    assert model_meta.io_spec.outputs[0].shape == [-1, 4]
+    assert "eval_val" in summary

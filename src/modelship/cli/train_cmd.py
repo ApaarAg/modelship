@@ -5,11 +5,10 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
-import yaml
 
 from modelship.config import load_config
-from modelship.exceptions import ModelShipError, TrainingError
-from modelship.train.config import DeviceOption, TrainingConfig
+from modelship.exceptions import ModelShipError
+from modelship.train.config import DeviceOption, TrainingConfig, load_config_overrides
 from modelship.train.trainer import train_pets_model
 
 train_app = typer.Typer(
@@ -17,26 +16,6 @@ train_app = typer.Typer(
     help="Train ResNet18 on Oxford-IIIT Pets and inspect training runs.",
     no_args_is_help=True,
 )
-
-
-def _load_file_overrides(config_path: Path) -> dict[str, Any]:
-    if not config_path.is_file():
-        raise TrainingError(
-            f"Training config file not found: {config_path}",
-            details={"path": str(config_path)},
-        )
-    raw = config_path.read_text(encoding="utf-8")
-    if config_path.suffix.lower() in (".yaml", ".yml"):
-        data = yaml.safe_load(raw)
-    else:
-        data = json.loads(raw)
-
-    if not isinstance(data, dict):
-        raise TrainingError(
-            f"Training config file must contain a mapping: {config_path}",
-            details={"path": str(config_path)},
-        )
-    return data
 
 
 @train_app.command("run")
@@ -104,7 +83,7 @@ def train_run_cmd(
 ) -> None:
     """Train ResNet18 using ModelShip train/val split manifests."""
     try:
-        overrides: dict[str, Any] = _load_file_overrides(config_file) if config_file else {}
+        overrides: dict[str, Any] = load_config_overrides(config_file) if config_file else {}
         if "data_dir" not in overrides:
             overrides["data_dir"] = load_config().data_dir
 
