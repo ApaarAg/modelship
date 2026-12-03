@@ -101,6 +101,29 @@ services:
       - "./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro"
       - "modelship_grafanadata:/var/lib/grafana"
 
+  control-plane:
+    build:
+      context: .
+      dockerfile: Dockerfile.control_plane
+    profiles: ["control-plane"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MODELSHIP_CP_ENVIRONMENT: ${MODELSHIP_CP_ENVIRONMENT:-development}
+      MODELSHIP_CP_HOST: 0.0.0.0
+      MODELSHIP_CP_PORT: 8001
+      MODELSHIP_CP_DATABASE_URL: ${MODELSHIP_CP_DATABASE_URL:-postgresql+psycopg://modelship:modelship_local_dev_pw@postgres:5432/modelship_deploy}
+      MODELSHIP_CP_JWT_SECRET: ${MODELSHIP_CP_JWT_SECRET:-dev-only-control-plane-jwt-secret-32chars!}
+      MODELSHIP_CP_CORS_ORIGINS: ${MODELSHIP_CP_CORS_ORIGINS:-["http://localhost:5173"]}
+      MODELSHIP_CP_WORK_DIR: /app/.modelship
+      MODELSHIP_CP_ARTIFACTS_DIR: /app/.modelship/artifacts
+      MODELSHIP_CP_DATA_DIR: /app/.modelship/data
+    ports:
+      - "${MODELSHIP_CP_PORT:-8001}:8001"
+    volumes:
+      - "./.modelship:/app/.modelship"
+
 volumes:
   modelship_pgdata:
   modelship_promdata:
