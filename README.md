@@ -13,6 +13,7 @@
 - **Milestone 4 (Custom PyTorch Experimentation):** Modular custom CNNs (`custom_cnn`, `deeper_cnn`, `bn_dropout_cnn`, `residual_cnn`, `resnet18`), optimizers/schedulers/augmentations, classification evaluation metrics, multi-run comparison, and CLI (`mship experiment ...`, `mship model summary`).
 - **Milestone 5 (Candidate Packaging & Quality Gates):** General-purpose candidate packaging, independent structured verification (`verification_report.json`), preprocessing consistency checks, independent `gate` dataset evaluation, configurable thresholds (`PASS`/`FAIL`/`INCOMPLETE`), Python SDK (`modelship`), and CLI (`mship candidate create|verify|evaluate|report|validate`).
 - **Milestone 6 (Release Engineering, Signed Receipts & Authorization):** Canonical float-free `ReleaseReceipt`, independent verification (`VALID`/`INVALID`/`INCOMPLETE`), Ed25519 detached signatures & separated `TrustPolicy`, GitHub Artifact Attestations (`gh attestation verify`), locked release state machine (`CREATED` → `VERIFIED` → `ACTIVE`/`SUPERSEDED`/`REVOKED`), `PromotionAuthorization` (honest solo mode + team separation-of-duties hook), `RollbackAuthorization`, and CLI (`mship release ...`).
+- **Milestone 7 (ONNX Export, Deployment Packages, FastAPI Serving & Deployment Records):** Framework-agnostic `ModelExporter` + PyTorch-to-ONNX export & parity validation (`mship export ...`), PyTorch-free verifiable `DeploymentPackage`, PIL/NumPy & tensor preprocessors, `ONNXRuntimeInferenceRuntime`, FastAPI inference API (`/health/live`, `/health/ready`, `/v1/model`, `/v1/predict`), PostgreSQL + SQLAlchemy 2.x + Alembic deployment/prediction records (`serve_unrecorded` & `fail_closed`), PyTorch-free multi-stage Docker & Compose stack, and `mship deploy ...` CLI/SDK.
 
 ## Documentation
 
@@ -22,6 +23,7 @@
 - [Experimentation Framework](docs/experiments.md)
 - [Candidates & Quality Gates](docs/candidates_and_gates.md)
 - [Release Engineering & Signed Receipts](docs/release_engineering.md)
+- [Model Deployment, ONNX Export & FastAPI Serving](docs/deployment_and_serving.md)
 
 ## Quickstart (Windows PowerShell)
 

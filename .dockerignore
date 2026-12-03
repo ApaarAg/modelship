@@ -1,0 +1,33 @@
+# Version control & local virtualenvs
+.git/
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local runtime artifacts, datasets, models, DBs, and secrets
+.env
+.env.*
+!.env.serve.example
+.modelship/
+mlflow.db
+mlruns/
+keys/
+*.private.pem
+*.pem
+*.safetensors
+*.onnx
+*.pt
+*.pth
+pgdata/
+
+# Non-serving docs and tests
+docs/
+tests/
+notebooks/

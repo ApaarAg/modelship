@@ -74,6 +74,26 @@ class AuthorizationError(ModelShipError):
     """Raised when promotion or rollback authorization is invalid or denied."""
 
 
+class ExportError(ModelShipError):
+    """Raised when model export or export validation fails."""
+
+
+class DeploymentPackageError(ModelShipError):
+    """Raised when deployment package creation or verification fails."""
+
+
+class ServingError(ModelShipError):
+    """Raised when inference serving request handling or initialization fails."""
+
+
+class InferenceRuntimeError(ServingError):
+    """Raised when loading or running an inference runtime backend fails."""
+
+
+class PersistenceError(ModelShipError):
+    """Raised when database persistence of deployments or predictions fails."""
+
+
 class CLIError(ModelShipError):
     """Raised when a CLI command fails to execute."""
 

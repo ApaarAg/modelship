@@ -1,0 +1,13 @@
+# Serving-only dependencies for PyTorch-free inference containers.
+# Keep aligned with [project.dependencies] in pyproject.toml (excludes torch/torchvision/mlflow/dvc).
+alembic>=1.14.0,<2.0
+cryptography>=44.0.0,<51.0
+fastapi>=0.115.0,<1.0
+numpy>=2.0.0,<3.0
+onnxruntime>=1.20.0,<2.0
+pillow>=11.0.0,<13.0
+psycopg[binary]>=3.2.0,<4.0
+pydantic>=2.10.0,<3.0
+pydantic-settings>=2.6.0,<3.0
+sqlalchemy>=2.0.35,<3.0
+uvicorn>=0.34.0,<1.0

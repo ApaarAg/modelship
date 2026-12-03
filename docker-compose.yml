@@ -1,0 +1,66 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-modelship_deploy}
+      POSTGRES_USER: ${POSTGRES_USER:-modelship}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-modelship_local_dev_pw}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - modelship_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-modelship} -d ${POSTGRES_DB:-modelship_deploy}",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MODELSHIP_SERVE_PACKAGE_DIR: /app/package
+      MODELSHIP_SERVE_ENVIRONMENT: ${MODELSHIP_SERVE_ENVIRONMENT:-staging}
+      MODELSHIP_SERVE_HOST: 0.0.0.0
+      MODELSHIP_SERVE_PORT: 8000
+      MODELSHIP_SERVE_MAX_BATCH_SIZE: ${MODELSHIP_SERVE_MAX_BATCH_SIZE:-32}
+      MODELSHIP_SERVE_MAX_REQUEST_BYTES: ${MODELSHIP_SERVE_MAX_REQUEST_BYTES:-5242880}
+      MODELSHIP_SERVE_DATABASE_URL: ${MODELSHIP_SERVE_DATABASE_URL:-postgresql+psycopg://modelship:modelship_local_dev_pw@postgres:5432/modelship_deploy}
+      MODELSHIP_SERVE_PERSISTENCE_MODE: ${MODELSHIP_SERVE_PERSISTENCE_MODE:-serve_unrecorded}
+      MODELSHIP_SERVE_REQUIRE_DATABASE_READY: ${MODELSHIP_SERVE_REQUIRE_DATABASE_READY:-false}
+      MODELSHIP_SERVE_REQUIRE_SIGNATURE: ${MODELSHIP_SERVE_REQUIRE_SIGNATURE:-false}
+      MODELSHIP_SERVE_TRUST_POLICY_PATH: ${MODELSHIP_SERVE_TRUST_POLICY_PATH:-}
+      MODELSHIP_SERVE_KEYS_DIR: ${MODELSHIP_SERVE_KEYS_DIR:-}
+      MODELSHIP_SERVE_DEPLOYMENT_ID: ${MODELSHIP_SERVE_DEPLOYMENT_ID:-}
+      MODELSHIP_SERVE_LOG_LEVEL: ${MODELSHIP_SERVE_LOG_LEVEL:-INFO}
+      MODELSHIP_SERVE_LOG_FORMAT: ${MODELSHIP_SERVE_LOG_FORMAT:-json}
+    ports:
+      - "${MODELSHIP_SERVE_PORT:-8000}:8000"
+    volumes:
+      - "${MODELSHIP_HOST_PACKAGE_DIR:-./.modelship/artifacts/deployments/active}:/app/package:ro"
+      - "${MODELSHIP_HOST_TRUST_DIR:-./.modelship/trust}:/app/trust:ro"
+      - "${MODELSHIP_HOST_KEYS_PUBLIC_DIR:-./.modelship/public-keys}:/app/keys:ro"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+
+volumes:
+  modelship_pgdata:
