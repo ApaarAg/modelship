@@ -164,8 +164,10 @@ class ONNXRuntimeInferenceRuntime:
                     f"runtime={node.shape}."
                 )
 
-    def predict(self, inputs: dict[str, Any]) -> dict[str, np.ndarray]:
-        """Run validated synchronous CPU inference for one batch of inputs."""
+    def predict_with_prepared(
+        self, inputs: dict[str, Any]
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """Validate inputs, run CPU inference, and return ``(prepared_inputs, outputs)``."""
         with self._lock:
             session = self._session
             manifest = self._manifest
@@ -197,6 +199,11 @@ class ONNXRuntimeInferenceRuntime:
                     f"Model produced non-finite output values for {spec.name!r}."
                 )
             results[spec.name] = np_arr
+        return prepared, results
+
+    def predict(self, inputs: dict[str, Any]) -> dict[str, np.ndarray]:
+        """Run validated synchronous CPU inference for one batch of inputs."""
+        _, results = self.predict_with_prepared(inputs)
         return results
 
     def health(self) -> RuntimeHealth:

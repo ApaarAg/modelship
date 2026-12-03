@@ -94,6 +94,10 @@ class PersistenceError(ModelShipError):
     """Raised when database persistence of deployments or predictions fails."""
 
 
+class MonitoringError(ModelShipError):
+    """Raised when monitoring telemetry, drift detection, labeling, or alerting fails."""
+
+
 class CLIError(ModelShipError):
     """Raised when a CLI command fails to execute."""
 

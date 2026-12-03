@@ -33,3 +33,6 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local knowledge graph
+graphify-out/

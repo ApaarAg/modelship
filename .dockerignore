@@ -27,7 +27,8 @@ keys/
 *.pth
 pgdata/
 
-# Non-serving docs and tests
+# Non-serving docs, monitoring provisioning, and tests
 docs/
+monitoring/
 tests/
 notebooks/

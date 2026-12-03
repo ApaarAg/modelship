@@ -14,6 +14,7 @@
 - **Milestone 5 (Candidate Packaging & Quality Gates):** General-purpose candidate packaging, independent structured verification (`verification_report.json`), preprocessing consistency checks, independent `gate` dataset evaluation, configurable thresholds (`PASS`/`FAIL`/`INCOMPLETE`), Python SDK (`modelship`), and CLI (`mship candidate create|verify|evaluate|report|validate`).
 - **Milestone 6 (Release Engineering, Signed Receipts & Authorization):** Canonical float-free `ReleaseReceipt`, independent verification (`VALID`/`INVALID`/`INCOMPLETE`), Ed25519 detached signatures & separated `TrustPolicy`, GitHub Artifact Attestations (`gh attestation verify`), locked release state machine (`CREATED` → `VERIFIED` → `ACTIVE`/`SUPERSEDED`/`REVOKED`), `PromotionAuthorization` (honest solo mode + team separation-of-duties hook), `RollbackAuthorization`, and CLI (`mship release ...`).
 - **Milestone 7 (ONNX Export, Deployment Packages, FastAPI Serving & Deployment Records):** Framework-agnostic `ModelExporter` + PyTorch-to-ONNX export & parity validation (`mship export ...`), PyTorch-free verifiable `DeploymentPackage`, PIL/NumPy & tensor preprocessors, `ONNXRuntimeInferenceRuntime`, FastAPI inference API (`/health/live`, `/health/ready`, `/v1/model`, `/v1/predict`), PostgreSQL + SQLAlchemy 2.x + Alembic deployment/prediction records (`serve_unrecorded` & `fail_closed`), PyTorch-free multi-stage Docker & Compose stack, and `mship deploy ...` CLI/SDK.
+- **Milestone 8 (Monitoring, Observability, Drift Detection & Model Performance):** Thread-safe bounded `MetricsRegistry` & Prometheus `/metrics` endpoint, extensible model-agnostic input/output/evaluation adapters, Alembic `0002_monitoring_tables` persistence (`monitoring_snapshots`, `drift_evaluations`, `ground_truth_labels`, `performance_evaluations`, `monitoring_alerts`, `prediction_outcomes`), PSI/KS/Chi-square input & prediction drift detection, duplicate-protected delayed ground-truth labeling & evaluation, deduplicated alerting (no automatic rollback), `mship monitor ...` CLI/SDK, and optional Prometheus + Grafana Compose stack.
 
 ## Documentation
 
@@ -24,6 +25,7 @@
 - [Candidates & Quality Gates](docs/candidates_and_gates.md)
 - [Release Engineering & Signed Receipts](docs/release_engineering.md)
 - [Model Deployment, ONNX Export & FastAPI Serving](docs/deployment_and_serving.md)
+- [Monitoring, Observability & Drift Detection](docs/monitoring_and_observability.md)
 
 ## Quickstart (Windows PowerShell)
 
