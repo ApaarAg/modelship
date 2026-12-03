@@ -94,6 +94,34 @@ class PersistenceError(ModelShipError):
     """Raised when database persistence of deployments or predictions fails."""
 
 
+class MonitoringError(ModelShipError):
+    """Raised when monitoring telemetry, drift detection, labeling, or alerting fails."""
+
+
+class ControlPlaneError(ModelShipError):
+    """Base exception for HTTP control-plane orchestration and state errors."""
+
+
+class AuthenticationError(ControlPlaneError):
+    """Raised when user credentials, access tokens, or refresh sessions are invalid."""
+
+
+class PermissionDeniedError(ControlPlaneError):
+    """Raised when an authenticated actor lacks the required role permission."""
+
+
+class ResourceNotFoundError(ControlPlaneError):
+    """Raised when a requested control-plane resource does not exist."""
+
+
+class ConflictError(ControlPlaneError):
+    """Raised when an operation conflicts with current state or an active lock."""
+
+
+class RateLimitError(ControlPlaneError):
+    """Raised when an IP or actor exceeds configured rate limits."""
+
+
 class CLIError(ModelShipError):
     """Raised when a CLI command fails to execute."""
 

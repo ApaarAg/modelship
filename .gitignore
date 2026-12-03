@@ -33,3 +33,7 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local knowledge graph & monitoring token secrets
+graphify-out/
+monitoring/prometheus/secrets/

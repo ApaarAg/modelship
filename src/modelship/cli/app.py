@@ -13,6 +13,7 @@ from modelship.cli.experiment_cmd import experiment_app
 from modelship.cli.export_cmd import export_app
 from modelship.cli.hash_cmd import hash_app
 from modelship.cli.model_cmd import model_app
+from modelship.cli.monitor_cmd import monitor_app
 from modelship.cli.release_cmd import release_app
 from modelship.cli.train_cmd import train_app
 from modelship.version import __version__
@@ -32,6 +33,7 @@ app.add_typer(model_app, name="model")
 app.add_typer(release_app, name="release")
 app.add_typer(export_app, name="export")
 app.add_typer(deploy_app, name="deploy")
+app.add_typer(monitor_app, name="monitor")
 
 
 @app.command()

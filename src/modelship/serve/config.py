@@ -33,15 +33,28 @@ class ServingSettings(BaseSettings):
     deployment_id: str | None = None
     log_level: str = "INFO"
     log_format: str = "json"
+    enable_metrics: bool = True
+    metrics_window_size: int = Field(default=1024, ge=64, le=50000)
+    throughput_window_seconds: float = Field(default=60.0, ge=1.0, le=3600.0)
+    enable_monitoring_summaries: bool = True
+    capture_prediction_outcomes: bool = True
+    monitoring_auth_token: str | None = None
+    reference_profile_path: Path | None = None
 
-    @field_validator("package_dir", "trust_policy_path", "keys_dir", mode="before")
+    @field_validator(
+        "package_dir",
+        "trust_policy_path",
+        "keys_dir",
+        "reference_profile_path",
+        mode="before",
+    )
     @classmethod
     def _empty_to_none_path(cls, value: Any) -> Path | None:
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
         return Path(str(value).strip())
 
-    @field_validator("database_url", "deployment_id", mode="before")
+    @field_validator("database_url", "deployment_id", "monitoring_auth_token", mode="before")
     @classmethod
     def _empty_to_none_str(cls, value: Any) -> str | None:
         if value is None or (isinstance(value, str) and not value.strip()):

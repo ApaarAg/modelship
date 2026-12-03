@@ -42,6 +42,7 @@ def test_dockerfile_requirements_and_dockerignore_security_hygiene() -> None:
         "*.onnx",
         "mlflow.db",
         "mlruns/",
+        "monitoring/",
         "tests/",
     ):
         assert pattern in dockerignore

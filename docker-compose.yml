@@ -41,6 +41,11 @@ services:
       MODELSHIP_SERVE_TRUST_POLICY_PATH: ${MODELSHIP_SERVE_TRUST_POLICY_PATH:-}
       MODELSHIP_SERVE_KEYS_DIR: ${MODELSHIP_SERVE_KEYS_DIR:-}
       MODELSHIP_SERVE_DEPLOYMENT_ID: ${MODELSHIP_SERVE_DEPLOYMENT_ID:-}
+      MODELSHIP_SERVE_ENABLE_METRICS: ${MODELSHIP_SERVE_ENABLE_METRICS:-true}
+      MODELSHIP_SERVE_METRICS_WINDOW_SIZE: ${MODELSHIP_SERVE_METRICS_WINDOW_SIZE:-1024}
+      MODELSHIP_SERVE_ENABLE_MONITORING_SUMMARIES: ${MODELSHIP_SERVE_ENABLE_MONITORING_SUMMARIES:-true}
+      MODELSHIP_SERVE_CAPTURE_PREDICTION_OUTCOMES: ${MODELSHIP_SERVE_CAPTURE_PREDICTION_OUTCOMES:-true}
+      MODELSHIP_SERVE_MONITORING_AUTH_TOKEN: ${MODELSHIP_SERVE_MONITORING_AUTH_TOKEN:-}
       MODELSHIP_SERVE_LOG_LEVEL: ${MODELSHIP_SERVE_LOG_LEVEL:-INFO}
       MODELSHIP_SERVE_LOG_FORMAT: ${MODELSHIP_SERVE_LOG_FORMAT:-json}
     ports:
@@ -62,5 +67,64 @@ services:
       retries: 6
       start_period: 15s
 
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    profiles: ["monitoring"]
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${PROMETHEUS_BIND_HOST:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - "./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
+      # Optional when MODELSHIP_SERVE_MONITORING_AUTH_TOKEN is enabled: mount token directory read-only
+      # - "./monitoring/prometheus/secrets:/etc/prometheus/secrets:ro"
+      - "modelship_promdata:/prometheus"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    profiles: ["monitoring"]
+    depends_on:
+      - prometheus
+    ports:
+      - "${GRAFANA_BIND_HOST:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:-modelship_local_dev_pw}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - "./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro"
+      - "./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro"
+      - "modelship_grafanadata:/var/lib/grafana"
+
+  control-plane:
+    build:
+      context: .
+      dockerfile: Dockerfile.control_plane
+    profiles: ["control-plane"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MODELSHIP_CP_ENVIRONMENT: ${MODELSHIP_CP_ENVIRONMENT:-development}
+      MODELSHIP_CP_HOST: 0.0.0.0
+      MODELSHIP_CP_PORT: 8001
+      MODELSHIP_CP_DATABASE_URL: ${MODELSHIP_CP_DATABASE_URL:-postgresql+psycopg://modelship:modelship_local_dev_pw@postgres:5432/modelship_deploy}
+      MODELSHIP_CP_JWT_SECRET: ${MODELSHIP_CP_JWT_SECRET:-dev-only-control-plane-jwt-secret-32chars!}
+      MODELSHIP_CP_CORS_ORIGINS: ${MODELSHIP_CP_CORS_ORIGINS:-["http://localhost:5173"]}
+      MODELSHIP_CP_WORK_DIR: /app/.modelship
+      MODELSHIP_CP_ARTIFACTS_DIR: /app/.modelship/artifacts
+      MODELSHIP_CP_DATA_DIR: /app/.modelship/data
+    ports:
+      - "${MODELSHIP_CP_PORT:-8001}:8001"
+    volumes:
+      - "./.modelship:/app/.modelship"
+
 volumes:
   modelship_pgdata:
+  modelship_promdata:
+  modelship_grafanadata:
