@@ -1,8 +1,27 @@
 """Typed Pydantic 2 contracts for ModelShip monitoring, drift, labeling, and alerting."""
 
+import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def _reject_boolean_or_nonfinite_label(value: Any) -> Any:
+    """Reject Python/JSON booleans before Pydantic int/float coercion and non-finite floats."""
+    if isinstance(value, bool):
+        raise ValueError("Boolean ground-truth labels are not allowed.")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Ground-truth label float must be finite.")
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, bool):
+                raise ValueError(
+                    "Boolean values are not allowed inside vector ground-truth labels."
+                )
+            if isinstance(item, float) and not math.isfinite(item):
+                raise ValueError("Vector ground-truth labels must contain finite numbers.")
+    return value
+
 
 DriftStatus = Literal["NORMAL", "WARNING", "CRITICAL", "INSUFFICIENT_DATA", "INVALID"]
 DriftScope = Literal["INPUT", "PREDICTION"]
@@ -68,6 +87,7 @@ class CategoricalFeatureSummary(BaseModel):
     valid_count: int = Field(ge=0)
     missing_count: int = Field(ge=0)
     counts: dict[str, int] = Field(default_factory=dict)
+    overflow_count: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _validate_counts(self) -> "CategoricalFeatureSummary":
@@ -172,6 +192,7 @@ class DeploymentMetricsSummary(BaseModel):
     failed_predictions: int = Field(ge=0)
     total_items: int = Field(ge=0)
     persistence_failures: int = Field(ge=0)
+    persistence_failures_observable: bool = True
     http_errors_by_code: dict[str, int] = Field(default_factory=dict)
     error_rate: float = Field(ge=0.0, le=1.0)
     throughput_rps: float = Field(ge=0.0)
@@ -271,9 +292,14 @@ class GroundTruthLabelInput(BaseModel):
 
     prediction_id: str = Field(min_length=1)
     sample_index: int = Field(default=0, ge=0)
-    true_label: int | float | str | list[int]
+    true_label: int | float | str | list[int] | list[float]
     label_source: str = Field(default="manual", min_length=1)
     label_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("true_label", mode="before")
+    @classmethod
+    def _validate_true_label_before(cls, value: Any) -> Any:
+        return _reject_boolean_or_nonfinite_label(value)
 
 
 class GroundTruthLabelRecord(BaseModel):
@@ -288,10 +314,15 @@ class GroundTruthLabelRecord(BaseModel):
     deployment_id: str = Field(min_length=1)
     release_id: str = Field(min_length=1)
     task: str = Field(min_length=1)
-    true_label: int | float | str | list[int]
+    true_label: int | float | str | list[int] | list[float]
     label_source: str = Field(min_length=1)
     label_metadata: dict[str, Any] = Field(default_factory=dict)
     recorded_at: str = Field(min_length=1)
+
+    @field_validator("true_label", mode="before")
+    @classmethod
+    def _validate_true_label_before(cls, value: Any) -> Any:
+        return _reject_boolean_or_nonfinite_label(value)
 
 
 class PerformanceEvaluationResult(BaseModel):

@@ -160,3 +160,67 @@ def test_output_and_evaluation_adapters_across_tasks() -> None:
     reg = build_default_registry()
     with pytest.raises(MonitoringError, match="No performance evaluation adapter"):
         reg.resolve_evaluation_adapter("graph_ranking")
+
+
+def test_coderabbit_adapter_regression_fixes() -> None:
+    # 1. Free-text strings hashed when not opted in (no literal PII strings in snapshot keys)
+    tab = TabularNumericInputAdapter()
+    pii_sum = tab.summarize_inputs({"free_text": ["alice@example.com secret payload"]})
+    cat_feat = pii_sum.features["free_text"]
+    assert "alice@example.com secret payload" not in cat_feat.counts
+    assert all(k.startswith("tok_") for k in cat_feat.counts)
+
+    # Approved categorical vocabulary & aligned baseline buckets preserve A vs B at cap=2
+    opt_tab = TabularNumericInputAdapter(allowed_categorical_features=["region"])
+    ref_cat_sum = opt_tab.summarize_inputs({"region": ["A"] * 51 + ["B"] * 49})
+    cur_cat_sum = summarize_categorical_values("region", ["A"] * 49 + ["B"] * 51, max_categories=2)
+    assert cur_cat_sum.valid_count == 100
+    aligned_cur = opt_tab.summarize_inputs(
+        {"region": ["A"] * 49 + ["B"] * 51}, reference_summary=ref_cat_sum
+    )
+    assert sorted(aligned_cur.features["region"].counts.keys()) == ["A", "B"]
+
+    # Literal "__other__" kept separate from genuine overflow
+    lit_other = summarize_categorical_values(
+        "kind", ["__other__", "__other__", "A", "B"], max_categories=2
+    )
+    assert lit_other.counts.get("__other__") == 2
+    assert lit_other.overflow_count >= 1
+    assert sum(lit_other.counts.values()) + lit_other.overflow_count == 4
+
+    # 2. Classification summary & outcome extraction decode [[0.2], [2.0]] identically
+    clf = ClassificationOutputAdapter()
+    ambig = {"logits": [[0.2], [2.0]]}
+    c_sum = clf.summarize_outputs(ambig)
+    c_out = clf.extract_prediction_outcomes(ambig)
+    assert c_sum.output_is_probabilities is False
+    assert [o.predicted_value for o in c_out] == [1, 1]
+    assert c_sum.predicted_class_counts == {"1": 2}
+
+    # 3. Rank-0 scalar outputs handled safely across regression & generic extractors
+    reg_out = RegressionOutputAdapter().extract_prediction_outcomes({"y": 7.0})
+    assert len(reg_out) == 1 and reg_out[0].predicted_value == 7.0
+
+    # 4. MultilabelPerformanceAdapter rejects non-binary, 0-width, bool & ragged inputs cleanly
+    ml_eval = MultilabelPerformanceAdapter()
+    for bad_rows in ([[0.9]], [[]], [[1, 0], [1]], [[True]]):
+        with pytest.raises(MonitoringError):
+            ml_eval.evaluate(bad_rows, [[0]])
+
+    # 5. Multi-target constant R2=None & overflow-safe finite RMSE + mse=None
+    r_eval = RegressionPerformanceAdapter()
+    r_const, _ = r_eval.evaluate([[0.0, 100.0], [0.0, 100.0]], [[1.0, 99.0], [1.0, 99.0]])
+    assert r_const["r2"] is None
+    assert r_const["r2_computable"] is False
+
+    r_big, big_warns = r_eval.evaluate([1e155] * 5, [0.0] * 5)
+    assert r_big["rmse"] is not None and np.isfinite(r_big["rmse"])
+    assert r_big["mse"] is None
+    assert any("MSE" in w for w in big_warns)
+
+    # 6. AutoInputSummaryAdapter dispatches rank-4 nested JSON lists cleanly without io_spec
+    auto = build_default_registry().resolve_input_adapter("custom")
+    nested_img = np.zeros((3, 1, 8, 8), dtype=np.float32).tolist()
+    auto_res = auto.summarize_inputs({"img": nested_img})
+    assert auto_res.adapter_name == "image_stats"
+    assert "img_ch0_mean" in auto_res.features

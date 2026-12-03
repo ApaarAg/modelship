@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from datetime import UTC
 from pathlib import Path
 
 import pytest
@@ -268,3 +269,227 @@ def test_monitoring_repository_fails_cleanly_on_unmigrated_or_unavailable_db(
             bad_repo.list_alerts()
     finally:
         bad_repo.close()
+
+
+def test_monitoring_repository_wave1_regressions(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import BigInteger
+
+    from modelship.deploy.db import run_migrations
+    from modelship.deploy.repository import SQLAlchemyPersistenceAdapter
+    from modelship.monitor.db import MonitoringSnapshotORM
+    from modelship.monitor.models import (
+        DeploymentMetricsSummary,
+        GroundTruthLabelInput,
+        LatencyPercentiles,
+        MonitoringSnapshotRecord,
+        PredictionOutcomeItem,
+    )
+
+    assert isinstance(MonitoringSnapshotORM.__table__.c.total_requests.type, BigInteger)
+    assert isinstance(MonitoringSnapshotORM.__table__.c.successful_predictions.type, BigInteger)
+    assert isinstance(MonitoringSnapshotORM.__table__.c.failed_predictions.type, BigInteger)
+    assert isinstance(MonitoringSnapshotORM.__table__.c.persistence_failures.type, BigInteger)
+
+    db_url = f"sqlite+pysqlite:///{(tmp_path / 'mon_wave1.db').as_posix()}"
+    run_migrations(db_url)
+    dep_repo = SQLAlchemyPersistenceAdapter(db_url)
+    mon_repo = MonitoringRepository(db_url)
+    try:
+        dep_repo.deployments.create_deployment(
+            deployment_id="dep-wave1",
+            release_id="rel-1",
+            export_id="exp-1",
+            promotion_id="prom-1",
+            environment="staging",
+            package_digest_sha256="a" * 64,
+            runtime_backend="onnxruntime",
+            runtime_version="1.20.0",
+            status="ACTIVE",
+            deployment_metadata={"task": "classification", "class_labels": ["a", "b"]},
+        )
+        # Updating an existing deployment preserves/merges metadata cleanly
+        updated = dep_repo.deployments.create_deployment(
+            deployment_id="dep-wave1",
+            release_id="rel-1",
+            export_id="exp-1",
+            promotion_id="prom-1",
+            environment="staging",
+            package_digest_sha256="a" * 64,
+            runtime_backend="onnxruntime",
+            runtime_version="1.20.0",
+            status="ACTIVE",
+            deployment_metadata={"env": "staging"},
+        )
+        assert updated.deployment_metadata["task"] == "classification"
+        assert updated.deployment_metadata["env"] == "staging"
+
+        # BigInteger counters (> 2**31) persist via MonitoringRepository
+        big_count = 2**31 + 999
+        mon_repo.record_snapshot(
+            MonitoringSnapshotRecord(
+                snapshot_id="snap-big-1",
+                deployment_id="dep-wave1",
+                release_id="rel-1",
+                environment="staging",
+                metrics=DeploymentMetricsSummary(
+                    deployment_id="dep-wave1",
+                    release_id="rel-1",
+                    environment="staging",
+                    model_version="v1.0.1",
+                    task="classification",
+                    total_requests=big_count,
+                    successful_predictions=big_count - 5,
+                    failed_predictions=5,
+                    total_items=big_count,
+                    persistence_failures=big_count - 10,
+                    throughput_rps=12.5,
+                    error_rate=0.001,
+                    latency=LatencyPercentiles(
+                        sample_count=10,
+                        p50_ms=1.0,
+                        p95_ms=2.0,
+                        p99_ms=3.0,
+                    ),
+                    deployment_available=True,
+                    captured_at=datetime.now(UTC).isoformat(),
+                ),
+                captured_at=datetime.now(UTC).isoformat(),
+            )
+        )
+        snaps = mon_repo.list_snapshots(deployment_id="dep-wave1")
+        assert snaps[0].metrics.total_requests == big_count
+        assert snaps[0].metrics.persistence_failures == big_count - 10
+
+        # Alert severity de-escalation updates active severity & records peak_severity
+        t0 = "2026-12-03T10:00:00+00:00"
+        t1 = "2026-12-03T10:05:00+00:00"
+        _, created = mon_repo.upsert_alert(
+            dedupe_key="HIGH_LATENCY:p95",
+            deployment_id="dep-wave1",
+            environment="staging",
+            release_id="rel-1",
+            rule_type="HIGH_LATENCY",
+            severity="CRITICAL",
+            title="Critical latency",
+            explanation="p95 very high",
+            recommendation="Scale replicas",
+            metric_name="p95_latency_ms",
+            metric_value=500.0,
+            threshold_value=200.0,
+            observed_at=t0,
+        )
+        assert created is True
+        de_esc, created_second = mon_repo.upsert_alert(
+            dedupe_key="HIGH_LATENCY:p95",
+            deployment_id="dep-wave1",
+            environment="staging",
+            release_id="rel-1",
+            rule_type="HIGH_LATENCY",
+            severity="WARNING",
+            title="Warning latency",
+            explanation="p95 elevated",
+            recommendation="Watch p95",
+            metric_name="p95_latency_ms",
+            metric_value=150.0,
+            threshold_value=100.0,
+            observed_at=t1,
+        )
+        assert created_second is False
+        assert de_esc.severity == "WARNING"
+        assert de_esc.threshold_value == pytest.approx(100.0)
+        assert de_esc.context["peak_severity"] == "CRITICAL"
+
+        # Older observed_at cannot clear a newer breach, whereas newer observed_at resolves it
+        assert (
+            mon_repo.resolve_open_alert_by_key(
+                deployment_id="dep-wave1",
+                dedupe_key="HIGH_LATENCY:p95",
+                note="stale clear",
+                observed_at="2026-12-03T10:02:00+00:00",
+            )
+            is None
+        )
+        resolved = mon_repo.resolve_open_alert_by_key(
+            deployment_id="dep-wave1",
+            dedupe_key="HIGH_LATENCY:p95",
+            note="recovered",
+            observed_at="2026-12-03T10:06:00+00:00",
+        )
+        assert resolved is not None
+        assert resolved.status == "RESOLVED"
+
+        # Offset ISO timestamps in fetch_labeled_prediction_pairs normalize cleanly to UTC
+        base_dt = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+        dep_repo.record_prediction(
+            prediction_id="pred-utc-1",
+            deployment_id="dep-wave1",
+            release_id="rel-1",
+            model_version="v1.0.1",
+            request_id="req-utc-1",
+            requested_at=base_dt,
+            completed_at=base_dt,
+            latency_ms=5.0,
+            status="SUCCESS",
+            batch_size=1,
+            predicted_outcomes=[
+                PredictionOutcomeItem(
+                    sample_index=0,
+                    task="classification",
+                    predicted_value="a",
+                    confidence=0.9,
+                )
+            ],
+        )
+        mon_repo.add_ground_truth_labels(
+            [
+                GroundTruthLabelInput(
+                    prediction_id="pred-utc-1",
+                    sample_index=0,
+                    true_label="a",
+                )
+            ],
+            skip_duplicates=True,
+        )
+        now_utc = datetime.now(UTC)
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        pairs = mon_repo.fetch_labeled_prediction_pairs(
+            "dep-wave1",
+            since=(now_utc - timedelta(minutes=2)).astimezone(ist_tz),
+            until=(now_utc + timedelta(minutes=2)).astimezone(ist_tz),
+        )
+        assert len(pairs) == 1
+
+        # Savepoint per item keeps non-duplicate labels when duplicate exists in same batch
+        dep_repo.record_prediction(
+            prediction_id="pred-utc-2",
+            deployment_id="dep-wave1",
+            release_id="rel-1",
+            model_version="v1.0.1",
+            request_id="req-utc-2",
+            requested_at=base_dt,
+            completed_at=base_dt,
+            latency_ms=5.0,
+            status="SUCCESS",
+            batch_size=1,
+            predicted_outcomes=[
+                PredictionOutcomeItem(
+                    sample_index=0,
+                    task="classification",
+                    predicted_value="b",
+                    confidence=0.8,
+                )
+            ],
+        )
+        inserted = mon_repo.add_ground_truth_labels(
+            [
+                GroundTruthLabelInput(prediction_id="pred-utc-1", sample_index=0, true_label="a"),
+                GroundTruthLabelInput(prediction_id="pred-utc-2", sample_index=0, true_label="b"),
+            ],
+            skip_duplicates=True,
+        )
+        assert [rec.prediction_id for rec in inserted] == ["pred-utc-2"]
+    finally:
+        mon_repo.close()
+        dep_repo.close()

@@ -240,3 +240,214 @@ def test_availability_persistence_error_rate_and_regression_alert_rules(tmp_path
     assert types["PERSISTENCE_FAILURE:prediction_db"] == "CRITICAL"
     assert types["PERFORMANCE_DEGRADATION:mae"] == "CRITICAL"
     assert types["PERFORMANCE_DEGRADATION:rmse"] == "CRITICAL"
+
+
+def test_wave5_alerts_service_security_and_read_only_report(tmp_path: Path) -> None:
+    import urllib.error
+    import urllib.request
+    from datetime import UTC, datetime
+
+    import pytest
+
+    from modelship.deploy.db import run_migrations
+    from modelship.deploy.repository import SQLAlchemyPersistenceAdapter
+    from modelship.exceptions import MonitoringError
+    from modelship.monitor.alerts import (
+        AlertThresholdConfig,
+        evaluate_and_persist_alerts,
+    )
+    from modelship.monitor.models import (
+        AlertRecord,
+        DeploymentMetricsSummary,
+        LatencyPercentiles,
+    )
+    from modelship.monitor.repository import MonitoringRepository
+    from modelship.monitor.service import _SameOriginRedirectHandler, create_monitoring_report
+
+    db_url = f"sqlite+pysqlite:///{(tmp_path / 'mon_alerts_wave5.db').as_posix()}"
+    run_migrations(db_url)
+    dep_repo = SQLAlchemyPersistenceAdapter(db_url)
+    mon_repo = MonitoringRepository(db_url)
+    try:
+        dep_repo.deployments.create_deployment(
+            deployment_id="dep-alert-w5",
+            release_id="rel-a5",
+            export_id="exp-a5",
+            promotion_id="prom-a5",
+            environment="prod",
+            package_digest_sha256="c" * 64,
+            runtime_backend="onnxruntime",
+            runtime_version="1.20.0",
+            status="ACTIVE",
+            deployment_metadata={"task": "classification"},
+        )
+
+        # 1. Mismatched deployment_id fails loudly
+        mismatched = DeploymentMetricsSummary(
+            deployment_id="other-dep",
+            release_id="rel-a5",
+            environment="prod",
+            model_version="v1.0.0",
+            task="classification",
+            total_requests=1,
+            successful_predictions=1,
+            failed_predictions=0,
+            total_items=1,
+            persistence_failures=0,
+            error_rate=0.0,
+            throughput_rps=1.0,
+            latency=LatencyPercentiles(sample_count=1, p50_ms=1.0, p95_ms=1.0, p99_ms=1.0),
+            deployment_available=True,
+            captured_at="2026-12-03T10:00:00+00:00",
+        )
+        with pytest.raises(MonitoringError, match="belongs to deployment"):
+            evaluate_and_persist_alerts("dep-alert-w5", database_url=db_url, metrics=mismatched)
+
+        # 2. Seed an open PERSISTENCE_FAILURE alert + custom HIGH_LATENCY alert
+        mon_repo.upsert_alert(
+            dedupe_key="PERSISTENCE_FAILURE:prediction_db",
+            deployment_id="dep-alert-w5",
+            environment="prod",
+            release_id="rel-a5",
+            rule_type="PERSISTENCE_FAILURE",
+            severity="CRITICAL",
+            title="Persistence outage",
+            explanation="DB insert failed",
+            recommendation="Check PostgreSQL",
+            metric_name="persistence_failures",
+            metric_value=3.0,
+            threshold_value=1.0,
+            observed_at="2026-12-03T10:00:00+00:00",
+        )
+        mon_repo.upsert_alert(
+            dedupe_key="HIGH_LATENCY:latency_p95_ms",
+            deployment_id="dep-alert-w5",
+            environment="prod",
+            release_id="rel-a5",
+            rule_type="HIGH_LATENCY",
+            severity="WARNING",
+            title="Custom threshold alert",
+            explanation="p95 above custom 50ms",
+            recommendation="Inspect latency",
+            metric_name="latency_p95_ms",
+            metric_value=80.0,
+            threshold_value=50.0,
+            context={"warning_threshold": 50.0, "critical_threshold": 100.0},
+            observed_at="2026-12-03T10:00:00+00:00",
+        )
+
+        # 3. DB-only metrics (persistence_failures_observable=False) preserve alert;
+        # respect_recorded_thresholds=True avoids clearing custom-threshold latency alert.
+        db_only_metrics = DeploymentMetricsSummary(
+            deployment_id="dep-alert-w5",
+            release_id="rel-a5",
+            environment="prod",
+            model_version="v1.0.0",
+            task="classification",
+            total_requests=100,
+            successful_predictions=100,
+            failed_predictions=0,
+            total_items=100,
+            persistence_failures=0,
+            persistence_failures_observable=False,
+            error_rate=0.0,
+            throughput_rps=10.0,
+            latency=LatencyPercentiles(sample_count=100, p50_ms=20.0, p95_ms=80.0, p99_ms=90.0),
+            deployment_available=True,
+            captured_at="2026-12-03T10:05:00+00:00",
+        )
+        _, resolved = evaluate_and_persist_alerts(
+            "dep-alert-w5",
+            database_url=db_url,
+            metrics=db_only_metrics,
+            thresholds=AlertThresholdConfig(),
+            respect_recorded_thresholds=True,
+        )
+        assert resolved == []
+        open_keys = {
+            a.dedupe_key for a in mon_repo.list_alerts(deployment_id="dep-alert-w5", status="OPEN")
+        }
+        assert "PERSISTENCE_FAILURE:prediction_db" in open_keys
+        assert "HIGH_LATENCY:latency_p95_ms" in open_keys
+
+        # 4. Failing notifier raises MonitoringError AFTER DB writes succeed
+        class FailingNotifier:
+            def notify(self, alert: AlertRecord, *, is_new: bool) -> None:
+                _ = (alert, is_new)
+                raise RuntimeError("webhook unreachable")
+
+        bad_metrics = DeploymentMetricsSummary(
+            deployment_id="dep-alert-w5",
+            release_id="rel-a5",
+            environment="prod",
+            model_version="v1.0.0",
+            task="classification",
+            total_requests=100,
+            successful_predictions=50,
+            failed_predictions=50,
+            total_items=100,
+            persistence_failures=0,
+            error_rate=0.5,
+            throughput_rps=5.0,
+            latency=LatencyPercentiles(sample_count=100, p50_ms=10.0, p95_ms=20.0, p99_ms=30.0),
+            deployment_available=True,
+            captured_at="2026-12-03T10:10:00+00:00",
+        )
+        with pytest.raises(MonitoringError, match="delivery failed"):
+            evaluate_and_persist_alerts(
+                "dep-alert-w5",
+                database_url=db_url,
+                metrics=bad_metrics,
+                notifier=FailingNotifier(),
+            )
+        assert any(
+            a.dedupe_key == "HIGH_ERROR_RATE:prediction_errors"
+            for a in mon_repo.list_alerts(deployment_id="dep-alert-w5", status="OPEN")
+        )
+
+        # 5. Read-only DB report (`persist=False`) evaluates stateless alerts without DB writes
+        pred_dt = datetime.now(UTC)
+        dep_repo.record_prediction(
+            prediction_id="pred-alert-lat",
+            deployment_id="dep-alert-w5",
+            release_id="rel-a5",
+            model_version="v1.0.0",
+            request_id="req-alert-lat",
+            requested_at=pred_dt,
+            completed_at=pred_dt,
+            latency_ms=900.0,
+            status="SUCCESS",
+            batch_size=1,
+        )
+        report = create_monitoring_report(
+            deployment_id="dep-alert-w5",
+            database_url=db_url,
+            alert_thresholds=AlertThresholdConfig(
+                latency_p99_warning_ms=50.0,
+                latency_p99_critical_ms=100.0,
+            ),
+            persist=False,
+        )
+        assert any(
+            a.dedupe_key == "HIGH_LATENCY:latency_p99_ms" and a.severity == "CRITICAL"
+            for a in report.open_alerts
+        )
+        assert all(
+            a.dedupe_key != "HIGH_LATENCY:latency_p99_ms"
+            for a in mon_repo.list_alerts(deployment_id="dep-alert-w5", status="OPEN")
+        )
+
+        # 6. _SameOriginRedirectHandler blocks cross-origin and HTTPS downgrade redirects
+        handler = _SameOriginRedirectHandler(orig_scheme="https", orig_netloc="mon.example.com")
+        orig_req = urllib.request.Request("https://mon.example.com/v1/monitoring/status")
+        with pytest.raises(urllib.error.HTTPError, match="Blocked cross-origin redirect"):
+            handler.redirect_request(
+                orig_req, None, 302, "Found", {}, "https://evil.example.com/steal"
+            )
+        with pytest.raises(urllib.error.HTTPError, match="scheme change"):
+            handler.redirect_request(
+                orig_req, None, 302, "Found", {}, "http://mon.example.com/v1/monitoring/status"
+            )
+    finally:
+        mon_repo.close()
+        dep_repo.close()

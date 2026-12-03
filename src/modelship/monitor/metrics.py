@@ -46,6 +46,10 @@ _QUANTILES: tuple[tuple[str, float], ...] = (
     ("p90", 0.90),
 )
 
+KNOWN_HTTP_METHODS: frozenset[str] = frozenset(
+    {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+)
+
 ALLOWED_PATH_TEMPLATES: frozenset[str] = frozenset(
     {
         "/health/live",
@@ -156,7 +160,10 @@ class _DeploymentCounters:
         self.latency_count: int = 0
 
         self.latency_window_ms: deque[float] = deque(maxlen=window_size)
-        self.request_timestamps: deque[float] = deque(maxlen=max(window_size * 4, 2048))
+        # Bounded sub-second/second time buckets hold exact counts across arbitrary RPS without
+        # dropping completions inside the sliding window.
+        self.throughput_bucket_sec: float = max(0.1, throughput_window_seconds / 600.0)
+        self.throughput_buckets: deque[list[int]] = deque()
         self.deployment_available: bool = False
         self.created_monotonic: float = time.monotonic()
 
@@ -214,16 +221,20 @@ class _OnlineNumericAccumulator:
         self.bin_counts = new_counts
 
     def observe_summary(self, summary: NumericFeatureSummary) -> None:
+        if summary.valid_count > 0 and (
+            summary.min_value is None or summary.max_value is None or summary.mean is None
+        ):
+            return
         self.sample_count += summary.sample_count
         self.missing_count += summary.missing_count
         self.non_finite_count += summary.non_finite_count
-        if (
-            summary.valid_count == 0
-            or summary.min_value is None
-            or summary.max_value is None
-            or summary.mean is None
-        ):
+        if summary.valid_count == 0:
             return
+        assert (
+            summary.min_value is not None
+            and summary.max_value is not None
+            and summary.mean is not None
+        )
 
         # Combine Welford mean & M2 via Chan's parallel variance update
         n_a = self.valid_count
@@ -240,8 +251,16 @@ class _OnlineNumericAccumulator:
             delta = summary.mean - self.mean
             self.mean = self.mean + delta * (n_b / n_total)
             self.m2 = self.m2 + m2_b + (delta**2) * (n_a * n_b / n_total)
-            self.min_value = min(self.min_value or summary.min_value, summary.min_value)
-            self.max_value = max(self.max_value or summary.max_value, summary.max_value)
+            self.min_value = (
+                summary.min_value
+                if self.min_value is None
+                else min(self.min_value, summary.min_value)
+            )
+            self.max_value = (
+                summary.max_value
+                if self.max_value is None
+                else max(self.max_value, summary.max_value)
+            )
         self.valid_count = n_total
 
         if not self.bin_edges:
@@ -283,19 +302,29 @@ class _OnlineNumericAccumulator:
             self.bin_counts[pos] += summary.valid_count
 
     def _approx_quantile(self, q: float) -> float:
+        if (
+            self.min_value is not None
+            and self.max_value is not None
+            and self.max_value <= self.min_value
+        ):
+            return float(self.min_value)
         total = sum(self.bin_counts)
         if total <= 0 or not self.bin_edges:
             return self.mean
         target = q * total
         cum = 0
+        est = float(self.bin_edges[-1])
         for i, cnt in enumerate(self.bin_counts):
             if cum + cnt >= target and cnt > 0:
                 frac = (target - cum) / cnt
                 lo = self.bin_edges[i]
                 hi = self.bin_edges[i + 1]
-                return float(lo + frac * (hi - lo))
+                est = float(lo + frac * (hi - lo))
+                break
             cum += cnt
-        return float(self.bin_edges[-1])
+        if self.min_value is not None and self.max_value is not None:
+            est = max(float(self.min_value), min(float(self.max_value), est))
+        return est
 
     def to_summary(self) -> NumericFeatureSummary:
         if self.valid_count == 0:
@@ -327,7 +356,7 @@ class _OnlineNumericAccumulator:
 
 
 class _OnlineCategoricalAccumulator:
-    """Bounded category counter rolling rare overflow into ``__other__``."""
+    """Bounded category counter preserving literal keys vs separate overflow tail."""
 
     def __init__(self, feature_name: str, *, max_categories: int = 64) -> None:
         self.feature_name = feature_name
@@ -336,17 +365,19 @@ class _OnlineCategoricalAccumulator:
         self.valid_count: int = 0
         self.missing_count: int = 0
         self.counts: Counter[str] = Counter()
+        self.overflow_count: int = 0
 
     def observe_summary(self, summary: CategoricalFeatureSummary) -> None:
         self.sample_count += summary.sample_count
         self.valid_count += summary.valid_count
         self.missing_count += summary.missing_count
+        self.overflow_count += summary.overflow_count
         self.counts.update(summary.counts)
         if len(self.counts) > self.max_categories:
-            top = dict(self.counts.most_common(self.max_categories - 1))
+            top = dict(self.counts.most_common(self.max_categories))
             overflow = sum(self.counts.values()) - sum(top.values())
             if overflow > 0:
-                top["__other__"] = top.get("__other__", 0) + overflow
+                self.overflow_count += overflow
             self.counts = Counter(top)
 
     def to_summary(self) -> CategoricalFeatureSummary:
@@ -356,6 +387,7 @@ class _OnlineCategoricalAccumulator:
             valid_count=self.valid_count,
             missing_count=self.missing_count,
             counts=dict(sorted(self.counts.items())),
+            overflow_count=self.overflow_count,
         )
 
 
@@ -613,7 +645,16 @@ class MetricsRegistry:
             bucket.latency_bucket_counts[-1] += 1  # +Inf cumulative bucket
 
             bucket.latency_window_ms.append(safe_latency_ms)
-            bucket.request_timestamps.append(now_mono)
+            tick = int(now_mono / bucket.throughput_bucket_sec)
+            cutoff_tick = int(
+                (now_mono - bucket.throughput_window_seconds) / bucket.throughput_bucket_sec
+            )
+            while bucket.throughput_buckets and bucket.throughput_buckets[0][0] < cutoff_tick:
+                bucket.throughput_buckets.popleft()
+            if bucket.throughput_buckets and bucket.throughput_buckets[-1][0] == tick:
+                bucket.throughput_buckets[-1][1] += 1
+            else:
+                bucket.throughput_buckets.append([tick, 1])
 
     def record_persistence_failure(
         self, identity: DeploymentIdentity, *, mode: str = "serve_unrecorded"
@@ -632,7 +673,8 @@ class MetricsRegistry:
         status_code: int,
     ) -> None:
         """Record a bounded-label HTTP 4xx/5xx response against the active deployment."""
-        safe_method = _sanitize_label(method.upper(), default="GET", max_len=16)
+        upper_method = (method or "").strip().upper() or "GET"
+        safe_method = upper_method if upper_method in KNOWN_HTTP_METHODS else "OTHER"
         safe_path = normalize_path_template(path_template)
         safe_code = str(int(status_code)) if 100 <= status_code <= 599 else "other"
 
@@ -696,13 +738,19 @@ class MetricsRegistry:
 
     @staticmethod
     def _compute_throughput_rps(
-        timestamps: deque[float], *, window_seconds: float, created_mono: float
+        buckets: deque[list[int]],
+        *,
+        bucket_sec: float,
+        window_seconds: float,
+        created_mono: float,
     ) -> float:
-        if not timestamps:
+        if not buckets:
             return 0.0
         now_mono = time.monotonic()
-        cutoff = now_mono - window_seconds
-        recent_count = sum(1 for ts in timestamps if ts >= cutoff)
+        cutoff_tick = int((now_mono - window_seconds) / bucket_sec)
+        while buckets and buckets[0][0] < cutoff_tick:
+            buckets.popleft()
+        recent_count = sum(cnt for tick, cnt in buckets if tick >= cutoff_tick)
         elapsed = max(min(now_mono - created_mono, window_seconds), 1.0)
         return round(recent_count / elapsed, 4)
 
@@ -716,7 +764,8 @@ class MetricsRegistry:
     ) -> DeploymentMetricsSummary:
         lat = self._compute_latency_percentiles(bucket.latency_window_ms)
         rps = self._compute_throughput_rps(
-            bucket.request_timestamps,
+            bucket.throughput_buckets,
+            bucket_sec=bucket.throughput_bucket_sec,
             window_seconds=bucket.throughput_window_seconds,
             created_mono=bucket.created_monotonic,
         )
@@ -802,24 +851,37 @@ class MetricsRegistry:
         now_iso = datetime.now(tz=UTC).isoformat()
         with self._lock:
             buckets = [self._deployments[k] for k in sorted(self._deployments.keys())]
-            snapshots: list[tuple[_DeploymentCounters, DeploymentMetricsSummary]] = []
+            snapshots: list[tuple[dict[str, object], DeploymentMetricsSummary]] = []
             for b in buckets:
                 avail = (
                     available_override.get(b.identity.deployment_id, b.deployment_available)
                     if available_override is not None
                     else b.deployment_available
                 )
-                snapshots.append(
-                    (
-                        b,
-                        self._summarize_bucket_unlocked(
-                            b,
-                            available_override=avail,
-                            now_iso=now_iso,
-                            include_http_errors=False,
-                        ),
-                    )
+                summary = self._summarize_bucket_unlocked(
+                    b,
+                    available_override=avail,
+                    now_iso=now_iso,
+                    include_http_errors=False,
                 )
+                snap = {
+                    "core_labels": b.identity.core_labels(),
+                    "model_name": b.identity.model_name,
+                    "runtime_backend": b.identity.runtime_backend,
+                    "successful_predictions": b.successful_predictions,
+                    "failed_predictions": b.failed_predictions,
+                    "total_items_success": b.total_items_success,
+                    "total_items_error": b.total_items_error,
+                    "latency_bucket_counts": tuple(b.latency_bucket_counts),
+                    "latency_sum_seconds": b.latency_sum_seconds,
+                    "latency_count": b.latency_count,
+                    "persistence_failures": dict(b.persistence_failures),
+                    "http_errors": dict(b.http_errors),
+                    "drift_scores": dict(b.drift_scores),
+                    "performance_gauges": dict(b.performance_gauges),
+                    "active_alerts_by_severity": dict(b.active_alerts_by_severity),
+                }
+                snapshots.append((snap, summary))
 
         if not snapshots:
             return "# No ModelShip deployments registered yet.\n"
@@ -830,11 +892,11 @@ class MetricsRegistry:
                 "# TYPE modelship_deployment_info gauge",
             ]
         )
-        for b, _ in snapshots:
+        for snap, _ in snapshots:
             lbl = {
-                **b.identity.core_labels(),
-                "model_name": b.identity.model_name,
-                "runtime_backend": b.identity.runtime_backend,
+                **snap["core_labels"],
+                "model_name": snap["model_name"],
+                "runtime_backend": snap["runtime_backend"],
             }
             lines.append(f"modelship_deployment_info{_format_labels(lbl)} 1")
 
@@ -844,10 +906,10 @@ class MetricsRegistry:
                 "# TYPE modelship_deployment_available gauge",
             ]
         )
-        for b, s in snapshots:
+        for snap, s in snapshots:
             val = "1" if s.deployment_available else "0"
             lines.append(
-                f"modelship_deployment_available{_format_labels(b.identity.core_labels())} {val}"
+                f"modelship_deployment_available{_format_labels(snap['core_labels'])} {val}"
             )
 
         lines.extend(
@@ -856,15 +918,15 @@ class MetricsRegistry:
                 "# TYPE modelship_predictions_total counter",
             ]
         )
-        for b, _ in snapshots:
-            base = b.identity.core_labels()
+        for snap, _ in snapshots:
+            base = snap["core_labels"]
             lines.append(
                 f"modelship_predictions_total{_format_labels({**base, 'status': 'success'})} "
-                f"{b.successful_predictions}"
+                f"{snap['successful_predictions']}"
             )
             lines.append(
                 f"modelship_predictions_total{_format_labels({**base, 'status': 'error'})} "
-                f"{b.failed_predictions}"
+                f"{snap['failed_predictions']}"
             )
 
         lines.extend(
@@ -873,15 +935,15 @@ class MetricsRegistry:
                 "# TYPE modelship_prediction_items_total counter",
             ]
         )
-        for b, _ in snapshots:
-            base = b.identity.core_labels()
+        for snap, _ in snapshots:
+            base = snap["core_labels"]
             lines.append(
                 f"modelship_prediction_items_total{_format_labels({**base, 'status': 'success'})} "
-                f"{b.total_items_success}"
+                f"{snap['total_items_success']}"
             )
             lines.append(
                 f"modelship_prediction_items_total{_format_labels({**base, 'status': 'error'})} "
-                f"{b.total_items_error}"
+                f"{snap['total_items_error']}"
             )
 
         lines.extend(
@@ -890,9 +952,9 @@ class MetricsRegistry:
                 "# TYPE modelship_prediction_throughput_rps gauge",
             ]
         )
-        for b, s in snapshots:
+        for snap, s in snapshots:
             lines.append(
-                f"modelship_prediction_throughput_rps{_format_labels(b.identity.core_labels())} "
+                f"modelship_prediction_throughput_rps{_format_labels(snap['core_labels'])} "
                 f"{_format_float(s.throughput_rps)}"
             )
 
@@ -902,9 +964,9 @@ class MetricsRegistry:
                 "# TYPE modelship_prediction_error_rate gauge",
             ]
         )
-        for b, s in snapshots:
+        for snap, s in snapshots:
             lines.append(
-                f"modelship_prediction_error_rate{_format_labels(b.identity.core_labels())} "
+                f"modelship_prediction_error_rate{_format_labels(snap['core_labels'])} "
                 f"{_format_float(s.error_rate)}"
             )
 
@@ -926,10 +988,10 @@ class MetricsRegistry:
             ),
         ):
             lines.extend([f"# HELP {metric_name} {help_text}", f"# TYPE {metric_name} gauge"])
-            for b, s in snapshots:
+            for snap, s in snapshots:
                 val_f = getattr(s.latency, attr_name)
                 val_s = _format_float(val_f if val_f is not None else 0.0)
-                lines.append(f"{metric_name}{_format_labels(b.identity.core_labels())} {val_s}")
+                lines.append(f"{metric_name}{_format_labels(snap['core_labels'])} {val_s}")
 
         lines.extend(
             [
@@ -937,25 +999,23 @@ class MetricsRegistry:
                 "# TYPE modelship_prediction_latency_seconds histogram",
             ]
         )
-        for b, _ in snapshots:
-            base = b.identity.core_labels()
+        for snap, _ in snapshots:
+            base = snap["core_labels"]
+            lat_buckets = snap["latency_bucket_counts"]
             for idx, le in enumerate(DEFAULT_LATENCY_BUCKETS_SECONDS):
                 lbl = _format_labels({**base, "le": f"{le:g}"})
-                lines.append(
-                    f"modelship_prediction_latency_seconds_bucket{lbl} "
-                    f"{b.latency_bucket_counts[idx]}"
-                )
+                lines.append(f"modelship_prediction_latency_seconds_bucket{lbl} {lat_buckets[idx]}")
             lines.append(
                 "modelship_prediction_latency_seconds_bucket"
-                f"{_format_labels({**base, 'le': '+Inf'})} {b.latency_bucket_counts[-1]}"
+                f"{_format_labels({**base, 'le': '+Inf'})} {lat_buckets[-1]}"
             )
             lines.append(
                 f"modelship_prediction_latency_seconds_sum{_format_labels(base)} "
-                f"{_format_float(b.latency_sum_seconds)}"
+                f"{_format_float(snap['latency_sum_seconds'])}"
             )
             lines.append(
                 f"modelship_prediction_latency_seconds_count{_format_labels(base)} "
-                f"{b.latency_count}"
+                f"{snap['latency_count']}"
             )
 
         lines.extend(
@@ -964,15 +1024,16 @@ class MetricsRegistry:
                 "# TYPE modelship_prediction_persistence_failures_total counter",
             ]
         )
-        for b, _ in snapshots:
-            base = b.identity.core_labels()
-            if not b.persistence_failures:
+        for snap, _ in snapshots:
+            base = snap["core_labels"]
+            pers_fail = snap["persistence_failures"]
+            if not pers_fail:
                 lines.append(
                     "modelship_prediction_persistence_failures_total"
                     f"{_format_labels({**base, 'mode': 'none'})} 0"
                 )
             else:
-                for mode, cnt in sorted(b.persistence_failures.items()):
+                for mode, cnt in sorted(pers_fail.items()):
                     lines.append(
                         "modelship_prediction_persistence_failures_total"
                         f"{_format_labels({**base, 'mode': mode})} {cnt}"
@@ -984,9 +1045,9 @@ class MetricsRegistry:
                 "# TYPE modelship_http_errors_total counter",
             ]
         )
-        for b, _ in snapshots:
-            base = b.identity.core_labels()
-            for (method, path_tmpl, code), cnt in sorted(b.http_errors.items()):
+        for snap, _ in snapshots:
+            base = snap["core_labels"]
+            for (method, path_tmpl, code), cnt in sorted(snap["http_errors"].items()):
                 lbl = _format_labels(
                     {**base, "method": method, "path_template": path_tmpl, "status_code": code}
                 )
@@ -998,9 +1059,9 @@ class MetricsRegistry:
                 "# TYPE modelship_drift_score gauge",
             ]
         )
-        for b, _ in snapshots:
-            base = b.identity.core_labels()
-            for scope, score in sorted(b.drift_scores.items()):
+        for snap, _ in snapshots:
+            base = snap["core_labels"]
+            for scope, score in sorted(snap["drift_scores"].items()):
                 lines.append(
                     f"modelship_drift_score{_format_labels({**base, 'scope': scope})} "
                     f"{_format_float(score)}"
@@ -1012,9 +1073,9 @@ class MetricsRegistry:
                 "# TYPE modelship_performance_metric gauge",
             ]
         )
-        for b, _ in snapshots:
-            base = b.identity.core_labels()
-            for metric_key, val in sorted(b.performance_gauges.items()):
+        for snap, _ in snapshots:
+            base = snap["core_labels"]
+            for metric_key, val in sorted(snap["performance_gauges"].items()):
                 lines.append(
                     f"modelship_performance_metric{_format_labels({**base, 'metric': metric_key})} "
                     f"{_format_float(val)}"
@@ -1026,10 +1087,11 @@ class MetricsRegistry:
                 "# TYPE modelship_active_alerts gauge",
             ]
         )
-        for b, _ in snapshots:
-            base = b.identity.core_labels()
+        for snap, _ in snapshots:
+            base = snap["core_labels"]
+            alert_map = snap["active_alerts_by_severity"]
             for sev in ("WARNING", "CRITICAL"):
-                cnt = b.active_alerts_by_severity.get(sev, 0)
+                cnt = alert_map.get(sev, 0)
                 lines.append(
                     f"modelship_active_alerts{_format_labels({**base, 'severity': sev})} {cnt}"
                 )

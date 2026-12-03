@@ -9,8 +9,10 @@ scrape_configs:
       - targets: ["api:8000"]
         labels:
           service: modelship-serve
-    # When MODELSHIP_SERVE_MONITORING_AUTH_TOKEN is enabled on the API server,
-    # provide the matching token via a mounted secret file instead of plain YAML:
+    # When MODELSHIP_SERVE_MONITORING_AUTH_TOKEN is enabled on the API server:
+    # 1. Write the exact token to ./monitoring/prometheus/secrets/monitoring_token (untracked, chmod 600)
+    # 2. Uncomment the secrets volume mount in docker-compose.yml (api/prometheus profile)
+    # 3. Uncomment the authorization block below and reload Prometheus:
     # authorization:
     #   type: Bearer
     #   credentials_file: /etc/prometheus/secrets/monitoring_token

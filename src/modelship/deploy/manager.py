@@ -175,7 +175,20 @@ def deploy_start(
             runtime_backend=manifest.serving_config.runtime_backend,
             runtime_version="pending",
             status="PENDING",
-            deployment_metadata={"package_dir": str(pkg_dir), "mode": mode},
+            deployment_metadata={
+                "package_dir": str(pkg_dir),
+                "mode": mode,
+                "package_id": manifest.package_id,
+                "release_version": manifest.release_version,
+                "model_name": manifest.model_metadata.name,
+                "task": manifest.model_metadata.task,
+                "class_labels": [
+                    label
+                    for label, _ in sorted(manifest.class_to_idx.items(), key=lambda kv: kv[1])
+                ]
+                if manifest.class_to_idx
+                else None,
+            },
         )
         adapter.deployments.mark_deploying(dep_id)
 

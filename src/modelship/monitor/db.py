@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -80,10 +81,10 @@ class MonitoringSnapshotORM(Base):
     release_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
     environment: Mapped[str] = mapped_column(String(64), nullable=False)
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    total_requests: Mapped[int] = mapped_column(Integer(), nullable=False)
-    successful_predictions: Mapped[int] = mapped_column(Integer(), nullable=False)
-    failed_predictions: Mapped[int] = mapped_column(Integer(), nullable=False)
-    persistence_failures: Mapped[int] = mapped_column(Integer(), nullable=False)
+    total_requests: Mapped[int] = mapped_column(BigInteger(), nullable=False)
+    successful_predictions: Mapped[int] = mapped_column(BigInteger(), nullable=False)
+    failed_predictions: Mapped[int] = mapped_column(BigInteger(), nullable=False)
+    persistence_failures: Mapped[int] = mapped_column(BigInteger(), nullable=False)
     error_rate: Mapped[float] = mapped_column(Float(), nullable=False)
     throughput_rps: Mapped[float] = mapped_column(Float(), nullable=False)
     latency_p50_ms: Mapped[float | None] = mapped_column(Float(), nullable=True)

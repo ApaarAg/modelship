@@ -34,5 +34,6 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Local knowledge graph
+# Local knowledge graph & monitoring token secrets
 graphify-out/
+monitoring/prometheus/secrets/

@@ -29,6 +29,7 @@
       },
       "fieldConfig": {
         "defaults": {
+          "noValue": "UNAVAILABLE",
           "mappings": [
             {
               "options": {
@@ -90,6 +91,8 @@
             "uid": "modelship-prometheus"
           },
           "expr": "modelship_deployment_available{deployment_id=~\"$deployment_id\"}",
+          "instant": true,
+          "range": false,
           "legendFormat": "{{deployment_id}} ({{environment}})",
           "refId": "A"
         }
@@ -147,7 +150,28 @@
         "defaults": {
           "unit": "percentunit"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "reqps"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "HTTP errors/sec"
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 5,

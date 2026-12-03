@@ -31,9 +31,11 @@ from modelship.contracts.models import ModelMetadata
 from modelship.exceptions import MonitoringError
 from modelship.monitor.adapters import (
     AutoInputSummaryAdapter,
+    ImageStatsInputAdapter,
     InputSummaryAdapter,
     MonitoringAdapterRegistry,
     OutputSummaryAdapter,
+    TabularNumericInputAdapter,
     build_default_registry,
     summarize_numeric_values,
 )
@@ -116,6 +118,20 @@ def _ks_asymptotic_pvalue(d_stat: float, n1: int, n2: int) -> float:
     lam = (en + 0.12 + 0.11 / en) * d_stat
     if lam <= 0.0:
         return 1.0
+    # Use Jacobi-theta small-argument CDF expansion for small lambda where the
+    # alternating survival series converges slowly (e.g. tiny D at huge N).
+    if lam < 1.0:
+        inv_lam2 = (math.pi * math.pi) / (8.0 * lam * lam)
+        cdf_sum = 0.0
+        for k in range(1, 200):
+            odd = 2 * k - 1
+            term = math.exp(-(odd * odd) * inv_lam2)
+            cdf_sum += term
+            if term <= 1e-16 * max(cdf_sum, 1.0):
+                break
+        cdf = (math.sqrt(2.0 * math.pi) / lam) * cdf_sum
+        return max(0.0, min(1.0, 1.0 - cdf))
+
     total = 0.0
     sign = 1.0
     for j in range(1, 101):
@@ -178,34 +194,200 @@ def compute_ks_2samp(
     return round(d_stat, 6), round(p_val, 8)
 
 
+def _rebin_strict_into_target(
+    source_edges: Sequence[float],
+    source_counts: Sequence[int],
+    target_edges: Sequence[float],
+) -> list[int] | None:
+    """Place each non-empty source bin strictly inside one target bin without splitting."""
+    out = [0] * (len(target_edges) - 1)
+    for idx, cnt in enumerate(source_counts):
+        if cnt <= 0:
+            continue
+        s_lo = float(source_edges[idx])
+        s_hi = float(source_edges[idx + 1])
+        placed = False
+        # Check if an entire non-empty source bin fits inside one target bin without straddling
+        # any interior cutpoint.
+        for t_idx in range(len(out)):
+            t_lo = float(target_edges[t_idx])
+            t_hi = float(target_edges[t_idx + 1])
+            left_ok = t_idx == 0 or s_lo >= t_lo - 1e-9
+            right_ok = t_idx == len(out) - 1 or s_hi <= t_hi + 1e-9
+            if left_ok and right_ok:
+                out[t_idx] += int(cnt)
+                placed = True
+                break
+        if not placed:
+            return None
+    return out
+
+
+def _align_histograms_compatible(
+    ref_summary: NumericFeatureSummary,
+    cur_summary: NumericFeatureSummary,
+) -> tuple[list[int], list[int], list[float], list[str]] | None:
+    """Align ref/cur histograms cleanly onto compatible grids, or return None if incompatible."""
+    ref_edges = [float(x) for x in ref_summary.bin_edges]
+    ref_counts = [int(c) for c in ref_summary.bin_counts]
+    cur_edges = [float(x) for x in cur_summary.bin_edges]
+    cur_counts = [int(c) for c in cur_summary.bin_counts]
+
+    if not cur_edges or not cur_counts:
+        # Constant point-mass fallback when min == max without explicit bin edges
+        if (
+            cur_summary.min_value is not None
+            and cur_summary.max_value is not None
+            and math.isclose(cur_summary.min_value, cur_summary.max_value, abs_tol=1e-12)
+        ):
+            val = float(cur_summary.min_value)
+            clipped = float(np.clip(val, ref_edges[0], ref_edges[-1]))
+            pos = int(np.searchsorted(np.asarray(ref_edges), clipped, side="right") - 1)
+            pos = max(0, min(pos, len(ref_counts) - 1))
+            out = [0] * len(ref_counts)
+            out[pos] = cur_summary.valid_count
+            return ref_counts, out, ref_edges, []
+        return None
+
+    if len(ref_edges) == len(cur_edges) and np.allclose(ref_edges, cur_edges, atol=1e-9, rtol=1e-9):
+        return ref_counts, cur_counts, ref_edges, []
+
+    # Place constant-batch valid samples strictly at its scalar value
+    if (
+        cur_summary.min_value is not None
+        and cur_summary.max_value is not None
+        and math.isclose(cur_summary.min_value, cur_summary.max_value, abs_tol=1e-12)
+    ):
+        val = float(cur_summary.min_value)
+        clipped = float(np.clip(val, ref_edges[0], ref_edges[-1]))
+        pos = int(np.searchsorted(np.asarray(ref_edges), clipped, side="right") - 1)
+        pos = max(0, min(pos, len(ref_counts) - 1))
+        out = [0] * len(ref_counts)
+        out[pos] = cur_summary.valid_count
+        return ref_counts, out, ref_edges, []
+
+    # 1. Exact containment of finer current bins inside ref bins (zero distortion)
+    cur_in_ref = _rebin_strict_into_target(cur_edges, cur_counts, ref_edges)
+    if cur_in_ref is not None:
+        return ref_counts, cur_in_ref, ref_edges, []
+
+    # 2. Exact containment of finer ref bins inside current bins (requires >= 2 target bins)
+    if len(cur_counts) >= 2:
+        ref_in_cur = _rebin_strict_into_target(ref_edges, ref_counts, cur_edges)
+        if ref_in_cur is not None:
+            return (
+                ref_in_cur,
+                cur_counts,
+                cur_edges,
+                ["Evaluated histograms on coarser current bin boundaries."],
+            )
+
+    # 3. Shared intersection cutpoints spanning at least 2 comparable bins
+    shared_inner = [
+        r
+        for r in ref_edges[1:-1]
+        if any(math.isclose(r, c, abs_tol=1e-9, rel_tol=1e-9) for c in cur_edges[1:-1])
+    ]
+    if shared_inner:
+        common_edges = [
+            min(ref_edges[0], cur_edges[0]),
+            *shared_inner,
+            max(ref_edges[-1], cur_edges[-1]),
+        ]
+        r_comm = _rebin_strict_into_target(ref_edges, ref_counts, common_edges)
+        c_comm = _rebin_strict_into_target(cur_edges, cur_counts, common_edges)
+        if r_comm is not None and c_comm is not None:
+            return (
+                r_comm,
+                c_comm,
+                common_edges,
+                ["Evaluated histograms on shared common bin boundaries."],
+            )
+
+    return None
+
+
 def _align_histogram_counts(
     source_edges: Sequence[float],
     source_counts: Sequence[int],
     target_edges: Sequence[float],
 ) -> list[int]:
-    """Re-allocate ``source_counts`` onto ``target_edges`` via bin midpoints when edges differ."""
+    """Re-allocate ``source_counts`` onto ``target_edges`` via strict containment."""
     if len(source_edges) == len(target_edges) and np.allclose(
         source_edges, target_edges, atol=1e-9, rtol=1e-9
     ):
         return [int(c) for c in source_counts]
+    strict = _rebin_strict_into_target(source_edges, source_counts, target_edges)
+    if strict is not None:
+        return strict
+    raise MonitoringError(
+        "Incompatible histogram bin_edges cannot be aligned without distorting counts."
+    )
 
-    out = [0] * (len(target_edges) - 1)
-    src_arr = np.asarray(source_edges, dtype=np.float64)
-    tgt_arr = np.asarray(target_edges, dtype=np.float64)
-    mids = 0.5 * (src_arr[:-1] + src_arr[1:])
-    clipped = np.clip(mids, tgt_arr[0], tgt_arr[-1])
-    dest = np.searchsorted(tgt_arr, clipped, side="right") - 1
-    dest = np.clip(dest, 0, len(out) - 1)
-    for pos, cnt in zip(dest.tolist(), source_counts, strict=True):
-        out[int(pos)] += int(cnt)
-    return out
+
+def _constant_ref_counts(
+    ref_sum: NumericFeatureSummary, cur_sum: NumericFeatureSummary
+) -> tuple[list[int], list[int], list[str]] | None:
+    """Resolve [below, at, above] counts around a constant reference scalar value."""
+    assert ref_sum.min_value is not None
+    ref_val = float(ref_sum.min_value)
+    tol = max(abs(ref_val) * 1e-9, 1e-12)
+    ref_vec = [0, ref_sum.valid_count, 0]
+
+    c_min = cur_sum.min_value
+    c_max = cur_sum.max_value
+    if c_min is None or c_max is None:
+        return None
+    if c_max < ref_val - tol:
+        return (
+            ref_vec,
+            [cur_sum.valid_count, 0, 0],
+            ["All current values fell below constant reference."],
+        )
+    if c_min > ref_val + tol:
+        return (
+            ref_vec,
+            [0, 0, cur_sum.valid_count],
+            ["All current values exceeded constant reference."],
+        )
+    if math.isclose(c_min, ref_val, abs_tol=tol) and math.isclose(c_max, ref_val, abs_tol=tol):
+        return ref_vec, [0, cur_sum.valid_count, 0], []
+
+    # Check if cur_sum has 3-bin edges matching ref's [below, at, above] split cleanly
+    if (
+        len(cur_sum.bin_counts) == 3
+        and len(cur_sum.bin_edges) == 4
+        and cur_sum.bin_edges[1] <= ref_val <= cur_sum.bin_edges[2]
+        and math.isclose(
+            cur_sum.bin_edges[2] - cur_sum.bin_edges[1], 2 * tol, rel_tol=1e-4, abs_tol=1e-9
+        )
+    ):
+        return (
+            ref_vec,
+            [int(c) for c in cur_sum.bin_counts],
+            ["Constant reference evaluated over [below, exact, above] buckets."],
+        )
+
+    # Check if ref itself was summarized with 3-bin edges and cur shares them
+    if (
+        len(ref_sum.bin_counts) == 3
+        and len(cur_sum.bin_counts) == 3
+        and np.allclose(ref_sum.bin_edges, cur_sum.bin_edges, atol=1e-9, rtol=1e-9)
+    ):
+        return (
+            ref_vec,
+            [int(c) for c in cur_sum.bin_counts],
+            ["Constant reference evaluated over [below, exact, above] buckets."],
+        )
+
+    return None
 
 
 def compute_ks_from_summaries(
     ref_summary: NumericFeatureSummary,
     cur_summary: NumericFeatureSummary,
 ) -> tuple[float, float, list[str]]:
-    """Compute approximate empirical CDF KS statistic & p-value from bounded histograms."""
+    """Compute empirical CDF KS statistic & p-value from compatible bounded histograms."""
     if ref_summary.valid_count == 0 or cur_summary.valid_count == 0:
         raise MonitoringError("Cannot compute KS from empty numeric summary.")
     if not ref_summary.bin_edges or not ref_summary.bin_counts:
@@ -213,36 +395,38 @@ def compute_ks_from_summaries(
             f"Reference summary '{ref_summary.feature_name}' is missing histogram bin edges."
         )
 
-    aligned_cur = _align_histogram_counts(
-        cur_summary.bin_edges or [cur_summary.min_value or 0.0, cur_summary.max_value or 0.0],
-        cur_summary.bin_counts or [cur_summary.valid_count],
-        ref_summary.bin_edges,
-    )
-    ref_arr = np.asarray(ref_summary.bin_counts, dtype=np.float64)
-    cur_arr = np.asarray(aligned_cur, dtype=np.float64)
-
-    # Check explicit range shift beyond degenerate constant reference intervals
-    if (
+    is_const_ref = (
         ref_summary.min_value is not None
         and ref_summary.max_value is not None
         and math.isclose(ref_summary.min_value, ref_summary.max_value, abs_tol=1e-12)
-    ):
-        c_min = cur_summary.min_value
-        c_max = cur_summary.max_value
-        if (
-            c_min is not None
-            and c_max is not None
-            and (
-                not math.isclose(c_min, ref_summary.min_value, abs_tol=1e-9)
-                or not math.isclose(c_max, ref_summary.max_value, abs_tol=1e-9)
+    )
+    if is_const_ref:
+        const_res = _constant_ref_counts(ref_summary, cur_summary)
+        if const_res is None:
+            raise MonitoringError(
+                f"Summary for '{cur_summary.feature_name}' spans constant reference "
+                f"{ref_summary.min_value} without aligned [below, at, above] bins."
             )
-        ):
-            p_shift = _ks_asymptotic_pvalue(1.0, ref_summary.valid_count, cur_summary.valid_count)
-            return (
-                1.0,
-                round(p_shift, 8),
-                ["Constant reference shifted outside exact reference scalar value."],
-            )
+        ref_counts_c, cur_counts_c, notes = const_res
+        ref_arr = np.asarray(ref_counts_c, dtype=np.float64)
+        cur_arr = np.asarray(cur_counts_c, dtype=np.float64)
+        ref_cdf = np.cumsum(ref_arr) / float(np.sum(ref_arr))
+        cur_cdf = np.cumsum(cur_arr) / float(np.sum(cur_arr))
+        d_stat = float(np.max(np.abs(ref_cdf - cur_cdf)))
+        p_val = _ks_asymptotic_pvalue(d_stat, ref_summary.valid_count, cur_summary.valid_count)
+        return round(d_stat, 6), round(p_val, 8), notes
+
+    aligned = _align_histograms_compatible(ref_summary, cur_summary)
+    if aligned is None:
+        raise MonitoringError(
+            f"Incompatible histogram bin edges for '{cur_summary.feature_name}'; "
+            "re-summarize with reference bin_edges."
+        )
+    ref_counts_a, cur_counts_a, _, align_notes = aligned
+    ref_arr = np.asarray(ref_counts_a, dtype=np.float64)
+    cur_arr = np.asarray(cur_counts_a, dtype=np.float64)
+    if float(np.sum(ref_arr)) <= 0.0 or float(np.sum(cur_arr)) <= 0.0:
+        raise MonitoringError("Histogram bin counts sum to 0 despite valid_count > 0.")
 
     ref_cdf = np.cumsum(ref_arr) / float(np.sum(ref_arr))
     cur_cdf = np.cumsum(cur_arr) / float(np.sum(cur_arr))
@@ -251,7 +435,7 @@ def compute_ks_from_summaries(
     return (
         round(d_stat, 6),
         round(p_val, 8),
-        ["KS evaluated over aligned empirical histograms (privacy-safe mode)."],
+        [*align_notes, "KS evaluated over aligned empirical histograms (privacy-safe mode)."],
     )
 
 
@@ -337,10 +521,12 @@ def _evaluate_numeric_feature_drift(
             message=f"Feature '{name}' invalid: empty batch (0 samples).",
         )
 
-    missing_rate = round(cur_sum.missing_count / cur_sum.sample_count, 6)
-    non_finite_rate = round(cur_sum.non_finite_count / cur_sum.sample_count, 6)
+    raw_missing_rate = cur_sum.missing_count / cur_sum.sample_count
+    raw_non_finite_rate = cur_sum.non_finite_count / cur_sum.sample_count
+    missing_rate = round(raw_missing_rate, 6)
+    non_finite_rate = round(raw_non_finite_rate, 6)
 
-    if non_finite_rate > thresholds.max_non_finite_rate_critical:
+    if raw_non_finite_rate > thresholds.max_non_finite_rate_critical:
         return FeatureDriftResult(
             feature_name=name,
             feature_kind=feature_kind,  # type: ignore[arg-type]
@@ -352,7 +538,7 @@ def _evaluate_numeric_feature_drift(
             non_finite_rate=non_finite_rate,
             assumptions_met=False,
             warnings=[
-                f"Detected non-finite rate {non_finite_rate:.2%} > "
+                f"Detected non-finite rate {raw_non_finite_rate:.2%} > "
                 f"allowed {thresholds.max_non_finite_rate_critical:.2%}."
             ],
             message=f"Feature '{name}' invalid due to non-finite values ({non_finite_rate:.2%}).",
@@ -394,36 +580,94 @@ def _evaluate_numeric_feature_drift(
             ),
         )
 
-    # Evaluate PSI & KS
-    if (
+    if sum(ref_sum.bin_counts) <= 0 or (cur_sum.bin_counts and sum(cur_sum.bin_counts) <= 0):
+        return FeatureDriftResult(
+            feature_name=name,
+            feature_kind=feature_kind,  # type: ignore[arg-type]
+            method="psi+ks",
+            status="INVALID",
+            sample_count=cur_sum.valid_count,
+            reference_count=ref_sum.valid_count,
+            missing_rate=missing_rate,
+            non_finite_rate=non_finite_rate,
+            assumptions_met=False,
+            warnings=["Histogram bin_counts sum to 0 despite positive valid_count."],
+            message=f"Feature '{name}' invalid: empty histogram counts.",
+        )
+
+    # Evaluate PSI & KS safely (constant ref vs general histograms)
+    is_const_ref = (
         ref_sum.min_value is not None
         and ref_sum.max_value is not None
         and math.isclose(ref_sum.min_value, ref_sum.max_value, abs_tol=1e-12)
-        and cur_sum.min_value is not None
-        and cur_sum.max_value is not None
-        and (
-            not math.isclose(cur_sum.min_value, ref_sum.min_value, abs_tol=1e-9)
-            or not math.isclose(cur_sum.max_value, ref_sum.max_value, abs_tol=1e-9)
-        )
-    ):
-        # Constant feature shifted outside degenerate value -> explicit high PSI
-        ref_val = ref_sum.min_value
-        cur_mean = cur_sum.mean if cur_sum.mean is not None else cur_sum.min_value
-        in_range = 1 if math.isclose(cur_mean, ref_val, abs_tol=1e-9) else 0
-        psi_val = compute_psi_from_counts([ref_sum.valid_count, 0], [in_range, cur_sum.valid_count])
+    )
+    if is_const_ref:
+        const_res = _constant_ref_counts(ref_sum, cur_sum)
+        if const_res is None:
+            return FeatureDriftResult(
+                feature_name=name,
+                feature_kind=feature_kind,  # type: ignore[arg-type]
+                method="psi+ks",
+                status="INVALID",
+                sample_count=cur_sum.valid_count,
+                reference_count=ref_sum.valid_count,
+                missing_rate=missing_rate,
+                non_finite_rate=non_finite_rate,
+                assumptions_met=False,
+                warnings=[
+                    f"Cannot split summary across constant reference {ref_sum.min_value}; "
+                    "re-summarize with reference bin_edges."
+                ],
+                message=f"Feature '{name}' invalid: incompatible constant-reference summary.",
+            )
+        ref_c, cur_c, const_notes = const_res
+        warnings.extend(const_notes)
+        psi_val = compute_psi_from_counts(ref_c, cur_c)
     else:
-        aligned_cur = _align_histogram_counts(
-            cur_sum.bin_edges or [cur_sum.min_value or 0.0, cur_sum.max_value or 0.0],
-            cur_sum.bin_counts or [cur_sum.valid_count],
-            ref_sum.bin_edges,
-        )
-        psi_val = compute_psi_from_counts(ref_sum.bin_counts, aligned_cur)
+        aligned = _align_histograms_compatible(ref_sum, cur_sum)
+        if aligned is None:
+            return FeatureDriftResult(
+                feature_name=name,
+                feature_kind=feature_kind,  # type: ignore[arg-type]
+                method="psi+ks",
+                status="INVALID",
+                sample_count=cur_sum.valid_count,
+                reference_count=ref_sum.valid_count,
+                missing_rate=missing_rate,
+                non_finite_rate=non_finite_rate,
+                assumptions_met=False,
+                warnings=[
+                    "Incompatible summary histogram bin_edges cannot be aligned cleanly; "
+                    "re-summarize using reference bin_edges."
+                ],
+                message=f"Feature '{name}' invalid: incompatible histogram bin edges.",
+            )
+        ref_aligned, cur_aligned, _, align_notes = aligned
+        warnings.extend(align_notes)
+        psi_val = compute_psi_from_counts(ref_aligned, cur_aligned)
 
     if raw_ref_values is not None and raw_cur_values is not None:
         ks_stat, p_val = compute_ks_2samp(raw_ref_values, raw_cur_values)
     else:
-        ks_stat, p_val, ks_warn = compute_ks_from_summaries(ref_sum, cur_sum)
-        warnings.extend(ks_warn)
+        try:
+            ks_stat, p_val, ks_warn = compute_ks_from_summaries(ref_sum, cur_sum)
+        except MonitoringError as exc:
+            return FeatureDriftResult(
+                feature_name=name,
+                feature_kind=feature_kind,  # type: ignore[arg-type]
+                method="psi+ks",
+                status="INVALID",
+                sample_count=cur_sum.valid_count,
+                reference_count=ref_sum.valid_count,
+                missing_rate=missing_rate,
+                non_finite_rate=non_finite_rate,
+                assumptions_met=False,
+                warnings=[*warnings, exc.message],
+                message=f"Feature '{name}' invalid: {exc.message}",
+            )
+        for w in ks_warn:
+            if w not in warnings:
+                warnings.append(w)
 
     status: DriftStatus = "NORMAL"
     if psi_val >= thresholds.psi_critical or p_val <= thresholds.ks_alpha_critical:
@@ -431,10 +675,10 @@ def _evaluate_numeric_feature_drift(
     elif psi_val >= thresholds.psi_warning or p_val <= thresholds.ks_alpha_warning:
         status = _worse_status(status, "WARNING")
 
-    if missing_rate >= thresholds.max_missing_rate_critical:
+    if raw_missing_rate >= thresholds.max_missing_rate_critical:
         status = _worse_status(status, "CRITICAL")
         warnings.append(f"Missing value rate {missing_rate:.2%} >= critical threshold.")
-    elif missing_rate >= thresholds.max_missing_rate_warning:
+    elif raw_missing_rate >= thresholds.max_missing_rate_warning:
         status = _worse_status(status, "WARNING")
         warnings.append(f"Missing value rate {missing_rate:.2%} >= warning threshold.")
 
@@ -594,12 +838,30 @@ def build_reference_profile(
     reg = registry or build_default_registry()
     in_summary: InputBatchSummary | None = None
     if inputs is not None:
-        in_ad = input_adapter or reg.resolve_input_adapter(
-            model_metadata.task, io_spec=model_metadata.io_spec
-        )
-        # Re-use num_bins when adapter is built-in Auto/Tabular/Image with num_bins attribute
-        if hasattr(in_ad, "num_bins"):
-            in_ad.num_bins = num_bins  # type: ignore[attr-defined]
+        if input_adapter is not None:
+            in_ad = input_adapter
+        else:
+            resolved_ad = reg.resolve_input_adapter(
+                model_metadata.task, io_spec=model_metadata.io_spec
+            )
+            if isinstance(resolved_ad, ImageStatsInputAdapter):
+                in_ad = ImageStatsInputAdapter(num_bins=num_bins)
+            elif isinstance(resolved_ad, TabularNumericInputAdapter):
+                in_ad = TabularNumericInputAdapter(
+                    max_features=resolved_ad.max_features,
+                    num_bins=num_bins,
+                    allow_raw_categorical_keys=resolved_ad.allow_raw_categorical_keys,
+                    allowed_categorical_features=resolved_ad.allowed_categorical_features,
+                )
+            elif isinstance(resolved_ad, AutoInputSummaryAdapter):
+                in_ad = AutoInputSummaryAdapter(
+                    num_bins=num_bins,
+                    max_features=resolved_ad._tabular.max_features,
+                    allow_raw_categorical_keys=resolved_ad._tabular.allow_raw_categorical_keys,
+                    allowed_categorical_features=resolved_ad._tabular.allowed_categorical_features,
+                )
+            else:
+                in_ad = resolved_ad
         in_summary = in_ad.summarize_inputs(inputs, io_spec=model_metadata.io_spec)
 
     pred_summary: PredictionBatchSummary | None = None
@@ -655,7 +917,12 @@ def evaluate_input_drift(
     if isinstance(current, InputBatchSummary):
         cur_sum = current
     else:
-        adapter = input_adapter or AutoInputSummaryAdapter(num_bins=cfg.psi_bins)
+        if input_adapter is not None:
+            adapter = input_adapter
+        elif ref_sum.adapter_name == "image_stats":
+            adapter = ImageStatsInputAdapter(num_bins=cfg.psi_bins)
+        else:
+            adapter = AutoInputSummaryAdapter(num_bins=cfg.psi_bins)
         cur_sum = adapter.summarize_inputs(current, reference_summary=ref_sum)
 
     now_iso = datetime.now(tz=UTC).isoformat()
@@ -742,13 +1009,18 @@ def evaluate_input_drift(
         elif isinstance(ref_feat, CategoricalFeatureSummary) and isinstance(
             cur_feat, CategoricalFeatureSummary
         ):
+            r_cats = dict(ref_feat.counts)
+            c_cats = dict(cur_feat.counts)
+            if ref_feat.overflow_count > 0 or cur_feat.overflow_count > 0:
+                r_cats["__mon_overflow__"] = ref_feat.overflow_count
+                c_cats["__mon_overflow__"] = cur_feat.overflow_count
             feat_results.append(
                 _evaluate_categorical_drift(
                     name=fname,
-                    ref_counts=ref_feat.counts,
+                    ref_counts=r_cats,
                     ref_total=ref_feat.sample_count,
                     ref_valid=ref_feat.valid_count,
-                    cur_counts=cur_feat.counts,
+                    cur_counts=c_cats,
                     cur_total=cur_feat.sample_count,
                     cur_valid=cur_feat.valid_count,
                     cur_missing=cur_feat.missing_count,
@@ -872,10 +1144,12 @@ def evaluate_prediction_drift(
             assumptions_note=assumptions_note,
         )
 
-    non_finite_rate = round(cur_sum.non_finite_count / cur_sum.sample_count, 6)
-    missing_rate = round(cur_sum.missing_count / cur_sum.sample_count, 6)
+    raw_non_finite_rate = cur_sum.non_finite_count / cur_sum.sample_count
+    raw_missing_rate = cur_sum.missing_count / cur_sum.sample_count
+    non_finite_rate = round(raw_non_finite_rate, 6)
+    missing_rate = round(raw_missing_rate, 6)
 
-    if non_finite_rate > cfg.max_non_finite_rate_critical or cur_sum.valid_count == 0:
+    if raw_non_finite_rate > cfg.max_non_finite_rate_critical or cur_sum.valid_count == 0:
         return DriftEvaluationResult(
             evaluation_id=eval_id,
             scope="PREDICTION",
@@ -984,6 +1258,27 @@ def evaluate_prediction_drift(
                 )
             )
 
+    if ref_sum.positive_label_counts:
+        for lbl_name in sorted(ref_sum.positive_label_counts.keys()):
+            ref_pos = max(0, int(ref_sum.positive_label_counts[lbl_name]))
+            ref_neg = max(0, ref_sum.valid_count - ref_pos)
+            cur_pos = max(0, int(cur_sum.positive_label_counts.get(lbl_name, 0)))
+            cur_neg = max(0, cur_sum.valid_count - cur_pos)
+            results.append(
+                _evaluate_categorical_drift(
+                    name=f"{lbl_name}_positive_rate",
+                    ref_counts={"positive": ref_pos, "negative": ref_neg},
+                    ref_total=ref_sum.sample_count,
+                    ref_valid=ref_sum.valid_count,
+                    cur_counts={"positive": cur_pos, "negative": cur_neg},
+                    cur_total=cur_sum.sample_count,
+                    cur_valid=cur_sum.valid_count,
+                    cur_missing=cur_sum.missing_count,
+                    thresholds=cfg,
+                    feature_kind="prediction",
+                )
+            )
+
     if not results:
         return DriftEvaluationResult(
             evaluation_id=eval_id,
@@ -1004,14 +1299,19 @@ def evaluate_prediction_drift(
     for r in results:
         overall = _worse_status(overall, r.status)
 
-    if missing_rate >= cfg.max_missing_rate_critical:
+    batch_missing_flagged = False
+    if raw_missing_rate >= cfg.max_missing_rate_critical:
         overall = _worse_status(overall, "CRITICAL")
-    elif missing_rate >= cfg.max_missing_rate_warning:
+        batch_missing_flagged = True
+    elif raw_missing_rate >= cfg.max_missing_rate_warning:
         overall = _worse_status(overall, "WARNING")
+        batch_missing_flagged = True
 
     psi_vals = [r.psi for r in results if r.psi is not None]
     p_vals = [r.p_value for r in results if r.p_value is not None]
     flagged = [r.feature_name for r in results if r.status != "NORMAL"]
+    if batch_missing_flagged:
+        flagged.append(f"missing_rate={missing_rate:.1%}")
     msg = (
         f"Prediction drift {overall}: {', '.join(flagged)} flagged."
         if flagged

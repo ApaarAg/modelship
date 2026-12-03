@@ -124,6 +124,51 @@ def _row_to_gt_label(row: GroundTruthLabelORM) -> GroundTruthLabelRecord:
     )
 
 
+def _apply_alert_refresh(
+    existing: MonitoringAlertORM,
+    *,
+    severity: AlertSeverity,
+    title: str,
+    explanation: str,
+    recommendation: str,
+    metric_value: float | None,
+    threshold_value: float | None,
+    context: dict[str, Any] | None,
+    obs_dt: datetime,
+    now: datetime,
+) -> AlertRecord:
+    """Refresh an OPEN alert row consistently (current severity aligned with breach details)."""
+    prev_ctx = dict(existing.context or {})
+    prev_peak = str(prev_ctx.get("peak_severity", existing.severity))
+    peak_severity: AlertSeverity = (
+        "CRITICAL" if prev_peak == "CRITICAL" or severity == "CRITICAL" else severity
+    )
+    prev_obs_raw = prev_ctx.get("_last_breach_observed_at")
+    effective_obs = obs_dt
+    if isinstance(prev_obs_raw, str):
+        try:
+            prev_obs = _parse_iso_dt(prev_obs_raw)
+            if prev_obs > effective_obs:
+                effective_obs = prev_obs
+        except ValueError:
+            pass
+
+    merged_ctx = dict(context or {})
+    merged_ctx["peak_severity"] = peak_severity
+    merged_ctx["_last_breach_observed_at"] = effective_obs.isoformat()
+
+    existing.severity = severity
+    existing.title = title
+    existing.explanation = explanation
+    existing.recommendation = recommendation
+    existing.metric_value = metric_value
+    existing.threshold_value = threshold_value
+    existing.context = merged_ctx
+    existing.last_seen_at = now
+    existing.occurrence_count += 1
+    return _row_to_alert(existing)
+
+
 def _row_to_alert(row: MonitoringAlertORM) -> AlertRecord:
     return AlertRecord(
         alert_id=row.alert_id,
@@ -458,7 +503,23 @@ class MonitoringRepository:
                         label_metadata=dict(item.label_metadata),
                         recorded_at=now,
                     )
-                    session.add(orm_row)
+                    if skip_duplicates:
+                        try:
+                            with session.begin_nested():
+                                session.add(orm_row)
+                                session.flush()
+                        except IntegrityError:
+                            winner = session.scalars(
+                                select(GroundTruthLabelORM).where(
+                                    GroundTruthLabelORM.prediction_id == item.prediction_id,
+                                    GroundTruthLabelORM.sample_index == item.sample_index,
+                                )
+                            ).first()
+                            if winner is not None:
+                                continue
+                            raise
+                    else:
+                        session.add(orm_row)
                     created.append(_row_to_gt_label(orm_row))
 
                 session.flush()
@@ -516,9 +577,9 @@ class MonitoringRepository:
                     .where(GroundTruthLabelORM.deployment_id == deployment_id)
                 )
                 if since is not None:
-                    stmt = stmt.where(GroundTruthLabelORM.recorded_at >= since)
+                    stmt = stmt.where(GroundTruthLabelORM.recorded_at >= _parse_iso_dt(since))
                 if until is not None:
-                    stmt = stmt.where(GroundTruthLabelORM.recorded_at <= until)
+                    stmt = stmt.where(GroundTruthLabelORM.recorded_at <= _parse_iso_dt(until))
                 stmt = stmt.order_by(GroundTruthLabelORM.recorded_at.asc())
 
                 pairs: list[
@@ -618,33 +679,41 @@ class MonitoringRepository:
         metric_value: float | None,
         threshold_value: float | None,
         context: dict[str, Any] | None = None,
+        observed_at: datetime | str | None = None,
     ) -> tuple[AlertRecord, bool]:
         """Insert or update an OPEN alert deduplicated by ``(deployment_id, dedupe_key)``."""
         now = datetime.now(tz=UTC)
+        obs_dt = _parse_iso_dt(observed_at) if observed_at is not None else now
         try:
             with self.session_factory() as session, session.begin():
                 existing = session.scalars(
-                    select(MonitoringAlertORM).where(
+                    select(MonitoringAlertORM)
+                    .where(
                         MonitoringAlertORM.deployment_id == deployment_id,
                         MonitoringAlertORM.dedupe_key == dedupe_key,
                         MonitoringAlertORM.status == "OPEN",
                     )
+                    .with_for_update()
                 ).first()
                 if existing is not None:
-                    # Escalate or refresh metadata without spawning duplicate open alerts
-                    if severity == "CRITICAL" or existing.severity == severity:
-                        existing.severity = severity
-                    existing.title = title
-                    existing.explanation = explanation
-                    existing.recommendation = recommendation
-                    existing.metric_value = metric_value
-                    existing.threshold_value = threshold_value
-                    existing.context = dict(context or {})
-                    existing.last_seen_at = now
-                    existing.occurrence_count += 1
+                    refreshed = _apply_alert_refresh(
+                        existing,
+                        severity=severity,
+                        title=title,
+                        explanation=explanation,
+                        recommendation=recommendation,
+                        metric_value=metric_value,
+                        threshold_value=threshold_value,
+                        context=context,
+                        obs_dt=obs_dt,
+                        now=now,
+                    )
                     session.flush()
-                    return _row_to_alert(existing), False
+                    return refreshed, False
 
+                init_ctx = dict(context or {})
+                init_ctx.setdefault("peak_severity", severity)
+                init_ctx["_last_breach_observed_at"] = obs_dt.isoformat()
                 row = MonitoringAlertORM(
                     alert_id=f"alt_{uuid.uuid4().hex[:16]}",
                     dedupe_key=dedupe_key,
@@ -660,7 +729,7 @@ class MonitoringRepository:
                     metric_name=metric_name,
                     metric_value=metric_value,
                     threshold_value=threshold_value,
-                    context=dict(context or {}),
+                    context=init_ctx,
                     triggered_at=now,
                     last_seen_at=now,
                     occurrence_count=1,
@@ -670,6 +739,40 @@ class MonitoringRepository:
                 session.add(row)
                 session.flush()
                 return _row_to_alert(row), True
+        except IntegrityError as exc:
+            try:
+                with self.session_factory() as session, session.begin():
+                    winner = session.scalars(
+                        select(MonitoringAlertORM)
+                        .where(
+                            MonitoringAlertORM.deployment_id == deployment_id,
+                            MonitoringAlertORM.dedupe_key == dedupe_key,
+                            MonitoringAlertORM.status == "OPEN",
+                        )
+                        .with_for_update()
+                    ).first()
+                    if winner is None:
+                        raise PersistenceError(
+                            f"Failed upserting alert '{dedupe_key}': IntegrityError"
+                        ) from exc
+                    refreshed = _apply_alert_refresh(
+                        winner,
+                        severity=severity,
+                        title=title,
+                        explanation=explanation,
+                        recommendation=recommendation,
+                        metric_value=metric_value,
+                        threshold_value=threshold_value,
+                        context=context,
+                        obs_dt=obs_dt,
+                        now=now,
+                    )
+                    session.flush()
+                    return refreshed, False
+            except SQLAlchemyError as inner_exc:
+                raise PersistenceError(
+                    f"Failed upserting alert '{dedupe_key}': {type(inner_exc).__name__}"
+                ) from inner_exc
         except SQLAlchemyError as exc:
             raise PersistenceError(
                 f"Failed upserting alert '{dedupe_key}': {type(exc).__name__}"
@@ -681,19 +784,32 @@ class MonitoringRepository:
         deployment_id: str,
         dedupe_key: str,
         note: str,
+        observed_at: datetime | str | None = None,
     ) -> AlertRecord | None:
         now = datetime.now(tz=UTC)
+        obs_dt = _parse_iso_dt(observed_at) if observed_at is not None else None
         try:
             with self.session_factory() as session, session.begin():
                 row = session.scalars(
-                    select(MonitoringAlertORM).where(
+                    select(MonitoringAlertORM)
+                    .where(
                         MonitoringAlertORM.deployment_id == deployment_id,
                         MonitoringAlertORM.dedupe_key == dedupe_key,
                         MonitoringAlertORM.status == "OPEN",
                     )
+                    .with_for_update()
                 ).first()
                 if row is None:
                     return None
+                if obs_dt is not None:
+                    breach_raw = (row.context or {}).get("_last_breach_observed_at")
+                    breach_dt = (
+                        _parse_iso_dt(breach_raw)
+                        if isinstance(breach_raw, str)
+                        else _parse_iso_dt(row.last_seen_at)
+                    )
+                    if obs_dt < breach_dt:
+                        return None
                 row.status = "RESOLVED"
                 row.resolved_at = now
                 row.resolution_note = note

@@ -73,6 +73,7 @@ class _RuleEvaluation:
     metric_value: float | None
     threshold_value: float | None
     context: dict[str, Any]
+    observed_at: str | None = None
 
 
 def _assess_upper_bound(
@@ -86,9 +87,15 @@ def _assess_upper_bound(
     unit: str,
     title_prefix: str,
     recommendation: str,
+    observed_at: str | None = None,
 ) -> _RuleEvaluation | None:
     if value is None or (warning_threshold is None and critical_threshold is None):
         return None
+    base_ctx: dict[str, Any] = {
+        "unit": unit,
+        "warning_threshold": warning_threshold,
+        "critical_threshold": critical_threshold,
+    }
     if critical_threshold is not None and value >= critical_threshold:
         return _RuleEvaluation(
             dedupe_key=dedupe_key,
@@ -105,7 +112,8 @@ def _assess_upper_bound(
             metric_name=metric_name,
             metric_value=value,
             threshold_value=critical_threshold,
-            context={"unit": unit, "level": "critical"},
+            context={**base_ctx, "level": "critical"},
+            observed_at=observed_at,
         )
     if warning_threshold is not None and value >= warning_threshold:
         return _RuleEvaluation(
@@ -123,7 +131,8 @@ def _assess_upper_bound(
             metric_name=metric_name,
             metric_value=value,
             threshold_value=warning_threshold,
-            context={"unit": unit, "level": "warning"},
+            context={**base_ctx, "level": "warning"},
+            observed_at=observed_at,
         )
     return _RuleEvaluation(
         dedupe_key=dedupe_key,
@@ -137,7 +146,8 @@ def _assess_upper_bound(
         metric_name=metric_name,
         metric_value=value,
         threshold_value=warning_threshold,
-        context={"unit": unit},
+        context=base_ctx,
+        observed_at=observed_at,
     )
 
 
@@ -151,9 +161,14 @@ def _assess_lower_bound(
     critical_floor: float | None,
     title_prefix: str,
     recommendation: str,
+    observed_at: str | None = None,
 ) -> _RuleEvaluation | None:
     if value is None or (warning_floor is None and critical_floor is None):
         return None
+    base_ctx: dict[str, Any] = {
+        "warning_threshold": warning_floor,
+        "critical_threshold": critical_floor,
+    }
     if critical_floor is not None and value <= critical_floor:
         return _RuleEvaluation(
             dedupe_key=dedupe_key,
@@ -169,7 +184,8 @@ def _assess_lower_bound(
             metric_name=metric_name,
             metric_value=value,
             threshold_value=critical_floor,
-            context={"level": "critical"},
+            context={**base_ctx, "level": "critical"},
+            observed_at=observed_at,
         )
     if warning_floor is not None and value <= warning_floor:
         return _RuleEvaluation(
@@ -186,7 +202,8 @@ def _assess_lower_bound(
             metric_name=metric_name,
             metric_value=value,
             threshold_value=warning_floor,
-            context={"level": "warning"},
+            context={**base_ctx, "level": "warning"},
+            observed_at=observed_at,
         )
     return _RuleEvaluation(
         dedupe_key=dedupe_key,
@@ -200,7 +217,8 @@ def _assess_lower_bound(
         metric_name=metric_name,
         metric_value=value,
         threshold_value=warning_floor,
-        context={},
+        context=base_ctx,
+        observed_at=observed_at,
     )
 
 
@@ -240,6 +258,7 @@ def _assess_drift_rule(
             metric_value=drift.max_psi,
             threshold_value=None,
             context=ctx,
+            observed_at=drift.evaluated_at,
         )
     if drift.status == "WARNING":
         return _RuleEvaluation(
@@ -255,6 +274,7 @@ def _assess_drift_rule(
             metric_value=drift.max_psi,
             threshold_value=None,
             context=ctx,
+            observed_at=drift.evaluated_at,
         )
     if drift.status == "INSUFFICIENT_DATA":
         # Insufficient samples must NOT erroneously auto-resolve prior real drift alerts
@@ -271,6 +291,7 @@ def _assess_drift_rule(
             metric_value=drift.max_psi,
             threshold_value=None,
             context=ctx,
+            observed_at=drift.evaluated_at,
         )
     return _RuleEvaluation(
         dedupe_key=dedupe_key,
@@ -285,6 +306,7 @@ def _assess_drift_rule(
         metric_value=drift.max_psi,
         threshold_value=None,
         context=ctx,
+        observed_at=drift.evaluated_at,
     )
 
 
@@ -319,6 +341,7 @@ def _build_rule_evaluations(
                     metric_value=0.0,
                     threshold_value=1.0,
                     context={"environment": metrics.environment},
+                    observed_at=metrics.captured_at,
                 )
             )
         else:
@@ -336,6 +359,7 @@ def _build_rule_evaluations(
                     metric_value=1.0,
                     threshold_value=1.0,
                     context={},
+                    observed_at=metrics.captured_at,
                 )
             )
 
@@ -368,6 +392,7 @@ def _build_rule_evaluations(
                 recommendation=(
                     "Check CPU thread contention, ONNX Runtime batch sizes, or host resource pressure."  # noqa: E501
                 ),
+                observed_at=metrics.captured_at,
             )
             if ev is not None:
                 rules.append(ev)
@@ -386,34 +411,37 @@ def _build_rule_evaluations(
                 recommendation=(
                     "Inspect recent error_category entries in predictions table and client payload schemas."  # noqa: E501
                 ),
+                observed_at=metrics.captured_at,
             )
             if ev_err is not None:
                 rules.append(ev_err)
 
-        # 4. Persistence failures
-        ev_pers = _assess_upper_bound(
-            dedupe_key="PERSISTENCE_FAILURE:prediction_db",
-            rule_type="PERSISTENCE_FAILURE",
-            metric_name="persistence_failures",
-            value=float(metrics.persistence_failures),
-            warning_threshold=(
-                float(thresholds.persistence_failure_warning_count)
-                if thresholds.persistence_failure_warning_count is not None
-                else None
-            ),
-            critical_threshold=(
-                float(thresholds.persistence_failure_critical_count)
-                if thresholds.persistence_failure_critical_count is not None
-                else None
-            ),
-            unit=" failures",
-            title_prefix="Prediction DB persistence failures",
-            recommendation=(
-                "Check PostgreSQL connectivity/timeouts and consider switching to fail_closed if strict audit persistence is required."  # noqa: E501
-            ),
-        )
-        if ev_pers is not None:
-            rules.append(ev_pers)
+        # 4. Persistence failures (only when source can observe prediction write failures)
+        if metrics.persistence_failures_observable:
+            ev_pers = _assess_upper_bound(
+                dedupe_key="PERSISTENCE_FAILURE:prediction_db",
+                rule_type="PERSISTENCE_FAILURE",
+                metric_name="persistence_failures",
+                value=float(metrics.persistence_failures),
+                warning_threshold=(
+                    float(thresholds.persistence_failure_warning_count)
+                    if thresholds.persistence_failure_warning_count is not None
+                    else None
+                ),
+                critical_threshold=(
+                    float(thresholds.persistence_failure_critical_count)
+                    if thresholds.persistence_failure_critical_count is not None
+                    else None
+                ),
+                unit=" failures",
+                title_prefix="Prediction DB persistence failures",
+                recommendation=(
+                    "Check PostgreSQL connectivity/timeouts and consider switching to fail_closed if strict audit persistence is required."  # noqa: E501
+                ),
+                observed_at=metrics.captured_at,
+            )
+            if ev_pers is not None:
+                rules.append(ev_pers)
 
     # 5. Input drift
     if input_drift is not None:
@@ -452,6 +480,7 @@ def _build_rule_evaluations(
                 recommendation=(
                     "Review recent labeled failures, check input drift, and evaluate rollback authorization if degradation persists."  # noqa: E501
                 ),
+                observed_at=performance.evaluated_at,
             )
             if ev_acc is not None:
                 rules.append(ev_acc)
@@ -465,6 +494,7 @@ def _build_rule_evaluations(
                 critical_floor=thresholds.min_classification_f1_critical,
                 title_prefix="Model macro-F1 degradation",
                 recommendation="Investigate per-class F1 drops and prepare retrained candidate.",
+                observed_at=performance.evaluated_at,
             )
             if ev_f1 is not None:
                 rules.append(ev_f1)
@@ -479,6 +509,7 @@ def _build_rule_evaluations(
                 unit="",
                 title_prefix="Model regression MAE degradation",
                 recommendation="Investigate target shift and evaluate rollback candidate.",
+                observed_at=performance.evaluated_at,
             )
             if ev_mae is not None:
                 rules.append(ev_mae)
@@ -493,6 +524,7 @@ def _build_rule_evaluations(
                 unit="",
                 title_prefix="Model regression RMSE degradation",
                 recommendation="Inspect outlier residuals and consider rollback authorization.",
+                observed_at=performance.evaluated_at,
             )
             if ev_rmse is not None:
                 rules.append(ev_rmse)
@@ -550,6 +582,55 @@ def evaluate_alert_rules_stateless(
     return alerts
 
 
+def _validate_alert_inputs_deployment(
+    *,
+    expected_deployment_id: str,
+    expected_release_id: str,
+    metrics: DeploymentMetricsSummary | None,
+    input_drift: DriftEvaluationResult | None,
+    prediction_drift: DriftEvaluationResult | None,
+    performance: PerformanceEvaluationResult | None,
+) -> None:
+    for label, obj in (
+        ("metrics", metrics),
+        ("input_drift", input_drift),
+        ("prediction_drift", prediction_drift),
+        ("performance", performance),
+    ):
+        if obj is None:
+            continue
+        if obj.deployment_id != expected_deployment_id:
+            raise MonitoringError(
+                f"Monitoring {label} belongs to deployment '{obj.deployment_id}', "
+                f"expected '{expected_deployment_id}'.",
+                details={
+                    "source": label,
+                    "expected_deployment_id": expected_deployment_id,
+                    "received_deployment_id": obj.deployment_id,
+                },
+            )
+        if obj.release_id not in ("", "unknown") and obj.release_id != expected_release_id:
+            raise MonitoringError(
+                f"Monitoring {label} belongs to release '{obj.release_id}', "
+                f"expected '{expected_release_id}'.",
+                details={
+                    "source": label,
+                    "expected_release_id": expected_release_id,
+                    "received_release_id": obj.release_id,
+                },
+            )
+
+
+def _policy_mismatches_open_alert(open_alert: AlertRecord, rule: _RuleEvaluation) -> bool:
+    ctx = open_alert.context or {}
+    rule_ctx = rule.context or {}
+    if "warning_threshold" not in ctx and "critical_threshold" not in ctx:
+        return False
+    return ctx.get("warning_threshold") != rule_ctx.get("warning_threshold") or ctx.get(
+        "critical_threshold"
+    ) != rule_ctx.get("critical_threshold")
+
+
 def evaluate_and_persist_alerts(
     deployment_id: str,
     *,
@@ -561,6 +642,7 @@ def evaluate_and_persist_alerts(
     thresholds: AlertThresholdConfig | None = None,
     notifier: AlertNotifier | None = None,
     auto_resolve: bool = True,
+    respect_recorded_thresholds: bool = False,
 ) -> tuple[list[AlertRecord], list[AlertRecord]]:
     """Evaluate alerts, deduplicate open records in DB, and return ``(open_alerts, newly_resolved)``."""  # noqa: E501
     cfg = thresholds or AlertThresholdConfig()
@@ -576,6 +658,15 @@ def evaluate_and_persist_alerts(
                 details={"deployment_id": deployment_id},
             )
 
+        _validate_alert_inputs_deployment(
+            expected_deployment_id=dep.deployment_id,
+            expected_release_id=dep.release_id,
+            metrics=metrics,
+            input_drift=input_drift,
+            prediction_drift=prediction_drift,
+            performance=performance,
+        )
+
         rules = _build_rule_evaluations(
             metrics=metrics,
             input_drift=input_drift,
@@ -583,8 +674,14 @@ def evaluate_and_persist_alerts(
             performance=performance,
             thresholds=cfg,
         )
+        open_by_key = {
+            a.dedupe_key: a
+            for a in mon_repo.list_alerts(deployment_id=dep.deployment_id, status="OPEN", limit=500)
+        }
         sink = notifier or NoOpAlertNotifier()
         newly_resolved: list[AlertRecord] = []
+        pending_notifications: list[tuple[AlertRecord, bool]] = []
+
         for r in rules:
             if r.triggered and r.severity is not None:
                 alert, is_new = mon_repo.upsert_alert(
@@ -601,21 +698,47 @@ def evaluate_and_persist_alerts(
                     metric_value=r.metric_value,
                     threshold_value=r.threshold_value,
                     context=r.context,
+                    observed_at=r.observed_at,
                 )
-                sink.notify(alert, is_new=is_new)
+                pending_notifications.append((alert, is_new))
             elif auto_resolve and r.resolve_when_clear:
+                existing_open = open_by_key.get(r.dedupe_key)
+                if (
+                    respect_recorded_thresholds
+                    and existing_open is not None
+                    and _policy_mismatches_open_alert(existing_open, r)
+                ):
+                    continue
                 resolved = mon_repo.resolve_open_alert_by_key(
                     deployment_id=dep.deployment_id,
                     dedupe_key=r.dedupe_key,
                     note=r.explanation,
+                    observed_at=r.observed_at,
                 )
                 if resolved is not None:
                     newly_resolved.append(resolved)
 
         open_alerts = mon_repo.list_alerts(deployment_id=dep.deployment_id, status="OPEN")
-        return open_alerts, newly_resolved
     finally:
         mon_repo.close()
+
+    notify_failures: list[str] = []
+    for alert, is_new in pending_notifications:
+        try:
+            sink.notify(alert, is_new=is_new)
+        except Exception as exc:
+            logger.error(
+                "alert_notification_delivery_failed",
+                extra={"alert_id": alert.alert_id, "error_type": type(exc).__name__},
+            )
+            notify_failures.append(f"{alert.alert_id}:{type(exc).__name__}")
+
+    if notify_failures:
+        raise MonitoringError(
+            "Alert rules were evaluated and persisted, but notification delivery failed.",
+            details={"failed_notifications": notify_failures},
+        )
+    return open_alerts, newly_resolved
 
 
 def list_monitoring_alerts(

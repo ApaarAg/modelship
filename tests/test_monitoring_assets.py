@@ -81,12 +81,29 @@ def test_prometheus_and_grafana_assets_reference_real_metrics() -> None:
     ):
         assert metric_name in expr_text
 
+    # Readiness panel uses instant query & noValue fallback; HTTP error panel separates reqps axis
+    readiness_panel = next(
+        p for p in dash["panels"] if p["title"] == "Deployment Health & Readiness"
+    )
+    assert readiness_panel["targets"][0].get("instant") is True
+    assert readiness_panel["fieldConfig"]["defaults"].get("noValue") == "UNAVAILABLE"
+    err_panel = next(p for p in dash["panels"] if p["title"] == "Prediction & HTTP Error Rates")
+    overrides = err_panel["fieldConfig"]["overrides"]
+    assert any(
+        ov.get("matcher", {}).get("options") == "B"
+        and any(
+            pr.get("id") == "unit" and pr.get("value") == "reqps" for pr in ov.get("properties", [])
+        )
+        for ov in overrides
+    )
+
 
 def test_docker_compose_monitoring_profile_validates_cleanly() -> None:
     compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert 'profiles: ["monitoring"]' in compose_text
     assert "prom/prometheus:" in compose_text
     assert "grafana/grafana:" in compose_text
+    assert "127.0.0.1" in compose_text
 
     docker_bin = shutil.which("docker")
     if docker_bin is None:

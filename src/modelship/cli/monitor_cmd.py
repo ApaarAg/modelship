@@ -58,12 +58,17 @@ monitor_app.add_typer(labels_app, name="labels")
 def _resolve_token(token: str | None) -> str | None:
     if token is not None and token.strip():
         return token.strip()
-    env_tok = os.environ.get("MODELSHIP_SERVE_MONITORING_TOKEN", "").strip()
+    env_tok = (
+        os.environ.get("MODELSHIP_SERVE_MONITORING_AUTH_TOKEN", "").strip()
+        or os.environ.get("MODELSHIP_SERVE_MONITORING_TOKEN", "").strip()
+    )
     return env_tok or None
 
 
-def _parse_cli_label_value(raw: str) -> Any:
+def _parse_cli_label_value(raw: str, *, as_string: bool = False) -> Any:
     cleaned = raw.strip()
+    if as_string:
+        return cleaned
     if cleaned.startswith("[") and cleaned.endswith("]"):
         try:
             return json.loads(cleaned)
@@ -71,6 +76,8 @@ def _parse_cli_label_value(raw: str) -> Any:
             return cleaned
     try:
         parsed = json.loads(cleaned)
+        if isinstance(parsed, str):
+            return parsed
         if isinstance(parsed, (int, float)) and not isinstance(parsed, bool):
             return parsed
     except json.JSONDecodeError:
@@ -135,6 +142,9 @@ def monitor_status_cmd(
     dep_id = deployment_id
 
     try:
+        db_requested = (
+            database_url is not None or deployment_id is not None or environment is not None
+        )
         if url is not None:
             readiness = fetch_live_readiness(url)
             try:
@@ -144,7 +154,7 @@ def monitor_status_cmd(
             except ModelShipError:
                 live_status = None
 
-        if database_url is not None or dep_id is not None or environment is not None:
+        if db_requested:
             if environment is not None and dep_id is None:
                 dep_id = _resolve_deployment_id_arg(
                     deployment_id=None, environment=environment, database_url=database_url
@@ -374,9 +384,9 @@ def monitor_drift_cmd(
         typer.Option("--url", help="Running inference URL to pull current streaming summaries."),
     ] = None,
     deployment_id: Annotated[
-        str,
+        str | None,
         typer.Option("--deployment-id", help="Deployment ID label/DB association."),
-    ] = "unassigned",
+    ] = None,
     database_url: Annotated[
         str | None,
         typer.Option("--database-url", help="Optional DB URL to persist drift evaluation."),
@@ -424,9 +434,20 @@ def monitor_drift_cmd(
 
         cur_input: InputBatchSummary | dict[str, Any] | None = None
         cur_pred: PredictionBatchSummary | dict[str, Any] | None = None
+        resolved_dep_id = deployment_id or "unassigned"
+        resolved_rel_id: str | None = None
 
         if url is not None:
             status_payload = fetch_live_monitoring_status(url, auth_token=auth_tok)
+            live_metrics = status_payload.get("metrics") or {}
+            live_dep_id = live_metrics.get("deployment_id")
+            live_rel_id = live_metrics.get("release_id")
+            if deployment_id is not None and live_dep_id and deployment_id != live_dep_id:
+                raise ModelShipError(
+                    f"Live endpoint serves deployment '{live_dep_id}', expected '{deployment_id}'."
+                )
+            resolved_dep_id = deployment_id or live_dep_id or "unassigned"
+            resolved_rel_id = live_rel_id
             if status_payload.get("input_summary") is not None:
                 cur_input = InputBatchSummary.model_validate(status_payload["input_summary"])
             if status_payload.get("prediction_summary") is not None:
@@ -448,11 +469,20 @@ def monitor_drift_cmd(
                 cur_input = InputBatchSummary.model_validate(raw_cur)
             elif "adapter_name" in raw_cur and "valid_count" in raw_cur:
                 cur_pred = PredictionBatchSummary.model_validate(raw_cur)
-            else:
-                cur_input = raw_cur.get("inputs", raw_cur) if scope in ("input", "both") else None
-                cur_pred = (
-                    raw_cur.get("outputs", raw_cur) if scope in ("prediction", "both") else None
+            elif "inputs" in raw_cur or "outputs" in raw_cur:
+                cur_input = (
+                    raw_cur["inputs"]
+                    if (scope in ("input", "both") and "inputs" in raw_cur)
+                    else None
                 )  # noqa: E501
+                cur_pred = (
+                    raw_cur["outputs"]
+                    if (scope in ("prediction", "both") and "outputs" in raw_cur)
+                    else None  # noqa: E501
+                )
+            else:
+                cur_input = raw_cur if scope in ("input", "both") else None
+                cur_pred = raw_cur if scope in ("prediction", "both") else None
 
         results: list[DriftEvaluationResult] = []
         if scope in ("input", "both") and ref.input_summary is not None and cur_input is not None:
@@ -460,7 +490,8 @@ def monitor_drift_cmd(
                 evaluate_input_drift(
                     ref,
                     cur_input,
-                    deployment_id=deployment_id,
+                    deployment_id=resolved_dep_id,
+                    release_id=resolved_rel_id,
                     thresholds=cfg,
                 )
             )
@@ -473,7 +504,8 @@ def monitor_drift_cmd(
                 evaluate_prediction_drift(
                     ref,
                     cur_pred,
-                    deployment_id=deployment_id,
+                    deployment_id=resolved_dep_id,
+                    release_id=resolved_rel_id,
                     thresholds=cfg,
                 )
             )
@@ -483,7 +515,7 @@ def monitor_drift_cmd(
                 "No comparable reference and current summaries found for the requested scope."
             )
 
-        if persist and database_url is not None:
+        if persist:
             db_url = resolve_deploy_database_url(database_url)
             ensure_monitoring_tables(db_url)
             repo = MonitoringRepository(db_url)
@@ -564,6 +596,7 @@ def monitor_alerts_cmd(
                 database_url=database_url,
                 metrics=metrics,
                 thresholds=AlertThresholdConfig(),
+                respect_recorded_thresholds=True,
             )
 
         status_filter: AlertStatus | None = None if status == "ALL" else status  # type: ignore[assignment]  # noqa: E501
@@ -601,8 +634,15 @@ def add_labels_cmd(
     ] = None,
     label: Annotated[
         str | None,
-        typer.Option("--label", help="Ground-truth label (class name/index, float, or JSON list)."),
+        typer.Option(
+            "--label",
+            help="Ground-truth label (class name/index, float, JSON list, or JSON-quoted string like '\"1\"').",  # noqa: E501
+        ),
     ] = None,
+    as_string: Annotated[
+        bool,
+        typer.Option("--as-string", help="Treat --label strictly as a literal string label."),
+    ] = False,
     sample_index: Annotated[
         int,
         typer.Option("--sample-index", help="Zero-based index within a batch prediction."),
@@ -650,7 +690,7 @@ def add_labels_cmd(
                 GroundTruthLabelInput(
                     prediction_id=prediction_id,
                     sample_index=sample_index,
-                    true_label=_parse_cli_label_value(label),
+                    true_label=_parse_cli_label_value(label, as_string=as_string),
                     label_source=source,
                 )
             ]

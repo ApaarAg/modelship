@@ -292,3 +292,99 @@ def test_direct_evaluation_supports_custom_adapter() -> None:
     )
     assert res.status == "OK"
     assert res.metrics["hit_rate"] == pytest.approx(2 / 3)
+
+
+def test_labels_reject_bool_support_multitarget_and_outcome_task_fallback(tmp_path: Path) -> None:
+    import math
+
+    from pydantic import ValidationError
+
+    from modelship.deploy.db import run_migrations
+    from modelship.deploy.repository import SQLAlchemyPersistenceAdapter
+    from modelship.monitor.evaluation import (
+        evaluate_deployment_performance,
+        validate_and_normalize_label,
+    )
+    from modelship.monitor.models import GroundTruthLabelRecord, PredictionOutcomeItem
+
+    with pytest.raises(ValidationError):
+        GroundTruthLabelInput(prediction_id="p1", true_label=True)
+    with pytest.raises(ValidationError):
+        GroundTruthLabelInput(prediction_id="p2", true_label=math.nan)
+    with pytest.raises(ValidationError):
+        GroundTruthLabelRecord(
+            label_id="l1",
+            prediction_id="p1",
+            deployment_id="d1",
+            release_id="rel-1",
+            task="classification",
+            true_label=False,
+        )
+
+    assert validate_and_normalize_label([1.25, 2.5], task="regression") == [1.25, 2.5]
+    with pytest.raises(MonitoringError):
+        validate_and_normalize_label([1.25, True], task="regression")
+
+    db_url = f"sqlite+pysqlite:///{(tmp_path / 'mon_eval_wave1.db').as_posix()}"
+    run_migrations(db_url)
+    dep_repo = SQLAlchemyPersistenceAdapter(db_url)
+    try:
+        # No `task` key in deployment_metadata; should resolve from PredictionOutcomeORM.task
+        dep_repo.deployments.create_deployment(
+            deployment_id="dep-reg-fallback",
+            release_id="rel-reg-1",
+            export_id="exp-reg-1",
+            promotion_id="prom-reg-1",
+            environment="staging",
+            package_digest_sha256="b" * 64,
+            runtime_backend="onnxruntime",
+            runtime_version="1.20.0",
+            status="ACTIVE",
+            deployment_metadata={},
+        )
+        base_dt = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+        for idx, (pred_vec, true_vec) in enumerate(
+            [([1.0, 2.0], [1.0, 2.0]), ([2.0, 4.0], [2.5, 3.5]), ([3.0, 6.0], [3.0, 6.0])]
+        ):
+            dep_repo.record_prediction(
+                prediction_id=f"reg-p-{idx}",
+                deployment_id="dep-reg-fallback",
+                release_id="rel-reg-1",
+                model_version="v1.0.0",
+                request_id=f"req-reg-{idx}",
+                requested_at=base_dt,
+                completed_at=base_dt,
+                latency_ms=4.0,
+                status="SUCCESS",
+                batch_size=1,
+                predicted_outcomes=[
+                    PredictionOutcomeItem(
+                        sample_index=0,
+                        task="regression",
+                        predicted_value=pred_vec,
+                    )
+                ],
+            )
+            ingest_ground_truth_labels(
+                [GroundTruthLabelInput(prediction_id=f"reg-p-{idx}", true_label=true_vec)],
+                database_url=db_url,
+            )
+
+        # Replay first prediction with mismatched label using skip_duplicates=True
+        replayed = ingest_ground_truth_labels(
+            [GroundTruthLabelInput(prediction_id="reg-p-0", true_label="invalid-replay")],
+            database_url=db_url,
+            skip_duplicates=True,
+        )
+        assert replayed == []
+
+        perf = evaluate_deployment_performance(
+            "dep-reg-fallback",
+            database_url=db_url,
+            min_samples=3,
+        )
+        assert perf.task == "regression"
+        assert perf.status == "OK"
+        assert "mae" in perf.metrics
+    finally:
+        dep_repo.close()

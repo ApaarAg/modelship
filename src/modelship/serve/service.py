@@ -369,20 +369,36 @@ class InferenceService:
             # Never fail /metrics scrape if DB is unavailable or unmigrated for 0002
             return
 
+    def _check_current_availability(self) -> bool:
+        """Compute live readiness consistently with `/health/ready`."""
+        rt_ready = self.package_verified and self.runtime.health().healthy
+        if not rt_ready:
+            return False
+        if not self.settings.require_database_ready:
+            return True
+        if self.persistence is None:
+            return False
+        try:
+            db_ok = bool(self.persistence.ping())
+        except Exception:
+            db_ok = False
+        self.metrics_registry.set_availability(self._deployment_identity.deployment_id, db_ok)
+        return db_ok
+
     def render_prometheus_metrics(self) -> str:
         """Render current deployment metrics in Prometheus exposition text format."""
         self._maybe_refresh_db_monitoring_gauges()
-        rt_ready = self.package_verified and self.runtime.health().healthy
+        avail = self._check_current_availability()
         dep_id = self._deployment_identity.deployment_id
-        return self.metrics_registry.render_prometheus(available_override={dep_id: rt_ready})
+        return self.metrics_registry.render_prometheus(available_override={dep_id: avail})
 
     def get_monitoring_status(self) -> dict[str, Any]:
         """Return bounded privacy-safe operational metrics and aggregated distribution summaries."""
-        rt_ready = self.package_verified and self.runtime.health().healthy
+        avail = self._check_current_availability()
         dep_id = self._deployment_identity.deployment_id
         metrics_summary = self.metrics_registry.get_summary(
             deployment_id=dep_id,
-            available_override=rt_ready,
+            available_override=avail,
         )
         in_sum = None
         pred_sum = None

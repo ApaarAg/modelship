@@ -219,3 +219,142 @@ def test_chi2_small_cell_assumptions_and_missing_input_schema() -> None:
     nan_tab[:20, 0] = float("nan")  # 40% missing on column 0
     nan_res = evaluate_input_drift(ref_p, {"f": nan_tab})
     assert nan_res.status == "CRITICAL"
+
+
+def test_coderabbit_drift_statistical_edge_cases() -> None:
+    from modelship.monitor.adapters import TabularNumericInputAdapter, summarize_numeric_values
+    from modelship.monitor.drift import _ks_asymptotic_pvalue
+    from modelship.monitor.models import InputBatchSummary, NumericFeatureSummary
+
+    # 1. Small positive lambda KS convergence (huge N, tiny D -> p near 1.0, never false CRITICAL)
+    p_tiny = _ks_asymptotic_pvalue(0.0000005, 2_000_000, 2_000_000)
+    assert p_tiny > 0.99
+
+    # 2. Constant reference with 99 zeros + one 0.001 gives D=0.01 (not 1.0)
+    meta = ModelMetadata(
+        name="const-check",
+        model_version="1.0.0",
+        framework="onnx",
+        task="tabular_regression",
+        io_spec=ModelIOSpec(
+            inputs=[FeatureSpec(name="x", dtype="float32", shape=[-1])],
+            outputs=[FeatureSpec(name="y", dtype="float32", shape=[-1, 1])],
+        ),
+    )
+    custom_in = TabularNumericInputAdapter(num_bins=10)
+    ref_const = build_reference_profile(
+        reference_id="ref-c",
+        model_metadata=meta,
+        inputs={"x": [0.0] * 100},
+        input_adapter=custom_in,
+        num_bins=20,
+    )
+    assert custom_in.num_bins == 10  # Caller adapter must not be mutated
+    small_dev = evaluate_input_drift(ref_const, {"x": [0.0] * 99 + [0.001]})
+    assert small_dev.feature_results[0].statistic == pytest.approx(0.01, abs=1e-4)
+
+    # 3. Incompatible summary histograms return INVALID rather than midpoint-distorted drift
+    ref_incomp = InputBatchSummary(
+        adapter_name="tabular_numeric",
+        sample_count=100,
+        features={
+            "v": NumericFeatureSummary(
+                feature_name="v",
+                sample_count=100,
+                valid_count=100,
+                missing_count=0,
+                non_finite_count=0,
+                min_value=0.0,
+                max_value=1.0,
+                mean=0.5,
+                std=0.5,
+                bin_edges=[0.0, 0.5, 1.0],
+                bin_counts=[50, 50],
+            )
+        },
+    )
+    cur_incomp = InputBatchSummary(
+        adapter_name="tabular_numeric",
+        sample_count=100,
+        features={
+            "v": NumericFeatureSummary(
+                feature_name="v",
+                sample_count=100,
+                valid_count=100,
+                missing_count=0,
+                non_finite_count=0,
+                min_value=0.0,
+                max_value=1.0,
+                mean=0.5,
+                std=0.5,
+                bin_edges=[0.0, 1.0],
+                bin_counts=[100],
+            )
+        },
+    )
+    incomp_res = evaluate_input_drift(ref_incomp, cur_incomp)
+    assert incomp_res.status == "INVALID"
+
+    # Zero-mass histogram cleanly flagged INVALID instead of raising
+    empty_mass = InputBatchSummary(
+        adapter_name="tabular_numeric",
+        sample_count=40,
+        features={
+            "v": NumericFeatureSummary(
+                feature_name="v",
+                sample_count=40,
+                valid_count=40,
+                missing_count=0,
+                non_finite_count=0,
+                min_value=0.0,
+                max_value=1.0,
+                mean=0.5,
+                std=0.1,
+                bin_edges=[0.0, 0.5, 1.0],
+                bin_counts=[0, 0],
+            )
+        },
+    )
+    assert evaluate_input_drift(ref_incomp, empty_mass).status == "INVALID"
+
+    # 4. Multilabel positive frequency shift detects threshold crossings (0.54 -> 0.56 @ 0.55)
+    from modelship.monitor.adapters import MultilabelOutputAdapter
+
+    ml_meta = ModelMetadata(
+        name="ml-thresh",
+        model_version="1.0.0",
+        framework="onnx",
+        task="multilabel",
+        io_spec=ModelIOSpec(
+            inputs=[FeatureSpec(name="x", dtype="float32", shape=[-1, 1])],
+            outputs=[FeatureSpec(name="probs", dtype="float32", shape=[-1, 1])],
+        ),
+    )
+    ml_out_ad = MultilabelOutputAdapter(threshold=0.55)
+    ml_ref_p = build_reference_profile(
+        reference_id="ref-ml-th",
+        model_metadata=ml_meta,
+        outputs={"probs": [[0.54]] * 98 + [[0.51], [0.59]]},
+        output_adapter=ml_out_ad,
+        class_labels=["tag"],
+    )
+    ml_cur_shift = evaluate_prediction_drift(
+        ml_ref_p,
+        {"probs": [[0.56]] * 98 + [[0.51], [0.59]]},
+        output_adapter=ml_out_ad,
+    )
+    assert ml_cur_shift.status == "CRITICAL"
+
+    # Batch-level missing rate reflected in message
+    reg_ref_p = build_reference_profile(
+        reference_id="ref-miss-msg",
+        model_metadata=meta,
+        outputs={
+            "y": summarize_numeric_values("y", [1.0, 2.0, 3.0] * 20).model_dump()
+            if False
+            else [[1.0], [2.0]] * 25
+        },  # noqa: E501
+    )
+    miss_batch = evaluate_prediction_drift(reg_ref_p, {"y": [None, [1.0], [2.0], [1.5]] * 15})
+    assert miss_batch.status == "CRITICAL"
+    assert "missing_rate=" in miss_batch.message

@@ -243,3 +243,116 @@ def test_bounded_window_concurrent_scrape_and_db_outage_metrics(tmp_path: Path) 
             r'\{[^}]*mode="serve_unrecorded"[^}]*\} 80\b',
             prom_text,
         )
+
+
+def test_coderabbit_metrics_readiness_and_overflow_fixes(tmp_path: Path) -> None:
+    from modelship.deploy.db import run_migrations
+    from modelship.deploy.package import create_deployment_package
+    from modelship.deploy.repository import SQLAlchemyPersistenceAdapter
+    from modelship.monitor.metrics import _OnlineNumericAccumulator
+    from modelship.monitor.models import NumericFeatureSummary
+
+    # 1. Bounded time-bucket throughput > 4096 completions without deque loss + canonical methods
+    reg = MetricsRegistry(window_size=32, throughput_window_seconds=60.0)
+    ident = DeploymentIdentity(deployment_id="dep-rps", release_id="rel-1", task="regression")
+    for _ in range(4500):
+        reg.record_prediction(ident, success=True, latency_ms=1.0)
+    summ = reg.get_summary(deployment_id="dep-rps")
+    assert summ.total_requests == 4500
+    assert summ.throughput_rps >= 4000.0  # No deque cap undercounting!
+
+    reg.record_http_error(
+        deployment_id="dep-rps", method="FUZZMETHOD", path_template="/weird", status_code=405
+    )
+    prom = reg.render_prometheus()
+    assert 'method="OTHER"' in prom
+    assert "FUZZMETHOD" not in prom
+
+    # 2. _OnlineNumericAccumulator retains 0.0 min/max, clamps quantiles, ignores broken stats
+    acc = _OnlineNumericAccumulator("z")
+    acc.observe_summary(
+        NumericFeatureSummary(
+            feature_name="z",
+            sample_count=5,
+            valid_count=5,
+            missing_count=0,
+            non_finite_count=0,
+            min_value=0.0,
+            max_value=0.0,
+            mean=0.0,
+            std=0.0,
+            bin_edges=[-0.5, 0.5],
+            bin_counts=[5],
+        )
+    )
+    acc.observe_summary(
+        NumericFeatureSummary(
+            feature_name="z",
+            sample_count=5,
+            valid_count=5,
+            missing_count=0,
+            non_finite_count=0,
+            min_value=10.0,
+            max_value=10.0,
+            mean=10.0,
+            std=0.0,
+            bin_edges=[9.5, 10.5],
+            bin_counts=[5],
+        )
+    )
+    acc.observe_summary(
+        NumericFeatureSummary(
+            feature_name="z",
+            sample_count=1,
+            valid_count=1,
+            missing_count=0,
+            non_finite_count=0,
+            mean=None,
+            min_value=None,
+            max_value=None,
+        )
+    )
+    s = acc.to_summary()
+    assert s.min_value == 0.0
+    assert s.valid_count == 10
+    assert 0.0 <= s.quantiles["p10"] <= 10.0
+
+    # 3. require_database_ready=True makes /metrics and /v1/monitoring/status report 0 / False
+    db_url = f"sqlite+pysqlite:///{(tmp_path / 'req_db.db').as_posix()}"
+    run_migrations(db_url)
+    ctx = _setup_promoted_export(tmp_path, environment="staging")
+    pkg_dir, _ = create_deployment_package(
+        ctx["rel"].release_id,
+        environment="staging",
+        output_dir=tmp_path / "packages",
+        releases_dir=ctx["releases_dir"],
+        exports_dir=ctx["exports_dir"],
+        keys_dir=ctx["keys_dir"],
+        trust_policy=ctx["trust_policy"],
+    )
+
+    class _DownDB(SQLAlchemyPersistenceAdapter):
+        def ping(self) -> bool:
+            return False
+
+    api = create_app(
+        ServingSettings(
+            package_dir=pkg_dir,
+            environment="staging",
+            keys_dir=ctx["keys_dir"],
+            trust_policy_path=tmp_path / "trust" / "policy.json",
+            require_signature=True,
+            deployment_id="dep-db-down",
+            require_database_ready=True,
+        ),
+        persistence=_DownDB(db_url),
+    )
+    with TestClient(api) as client:
+        assert client.get("/health/ready").status_code == 503
+        st_down = client.get("/v1/monitoring/status").json()
+        assert st_down["metrics"]["deployment_available"] is False
+        prom_down = client.get("/metrics").text
+        assert re.search(
+            r'modelship_deployment_available\{[^}]*deployment_id="dep-db-down"[^}]*\} 0\b',
+            prom_down,
+        )

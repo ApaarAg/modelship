@@ -85,6 +85,11 @@ class DeploymentRepository:
                     existing.runtime_backend = runtime_backend
                     existing.runtime_version = runtime_version
                     existing.package_digest_sha256 = package_digest_sha256
+                    if deployment_metadata:
+                        existing.deployment_metadata = {
+                            **(existing.deployment_metadata or {}),
+                            **deployment_metadata,
+                        }
                     session.flush()
                     return _row_to_deployment(existing)
 

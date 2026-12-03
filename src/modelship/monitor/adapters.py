@@ -1,8 +1,10 @@
 """Extensible, PyTorch-free input, output, and evaluation monitoring adapters."""
 
+import hashlib
+import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
@@ -91,7 +93,9 @@ def _build_bin_edges(finite: np.ndarray, *, num_bins: int) -> list[float]:
     unique_edges = np.unique(raw_edges.astype(np.float64))
     if unique_edges.size < 2:
         val = float(unique_edges[0])
-        return [val - 0.5, val + 0.5]
+        span = max(abs(val) * 0.05, 0.5)
+        tol = max(abs(val) * 1e-9, 1e-12)
+        return [val - span, val - tol, val + tol, val + span]
     return [float(x) for x in unique_edges]
 
 
@@ -152,12 +156,16 @@ def summarize_categorical_values(
     raw_values: Sequence[Any] | np.ndarray,
     *,
     max_categories: int = 64,
+    reference_categories: Sequence[str] | None = None,
+    allowed_values: Sequence[str] | None = None,
+    redact_unapproved: bool = False,
 ) -> CategoricalFeatureSummary:
-    """Create a bounded ``CategoricalFeatureSummary`` capping high-cardinality tails."""
+    """Create a bounded ``CategoricalFeatureSummary`` with PII-safe hashing & stable buckets."""
     items = raw_values.tolist() if isinstance(raw_values, np.ndarray) else list(raw_values)
     total = len(items)
     missing = 0
     counter: Counter[str] = Counter()
+    allowed_set = set(allowed_values) if allowed_values is not None else None
 
     for val in items:
         if (
@@ -167,14 +175,34 @@ def summarize_categorical_values(
         ):
             missing += 1
         else:
-            counter[str(val)] += 1
+            raw_str = str(val)
+            if redact_unapproved and (allowed_set is None or raw_str not in allowed_set):
+                key = f"tok_{hashlib.sha256(raw_str.encode('utf-8')).hexdigest()[:12]}"
+            else:
+                key = raw_str
+            counter[key] += 1
 
     valid = total - missing
-    if len(counter) > max_categories:
-        top_items = counter.most_common(max_categories - 1)
-        kept = dict(top_items)
-        kept["__other__"] = sum(counter.values()) - sum(kept.values())
-        counts = dict(sorted(kept.items()))
+    overflow_count = 0
+    if reference_categories is not None:
+        ref_keys = sorted(set(reference_categories))
+        counts = {k: int(counter.get(k, 0)) for k in ref_keys}
+        overflow_count = sum(cnt for k, cnt in counter.items() if k not in counts)
+    elif allowed_set is not None:
+        kept_keys = sorted(allowed_set)
+        counts = {k: int(counter.get(k, 0)) for k in kept_keys}
+        overflow_count = sum(cnt for k, cnt in counter.items() if k not in counts)
+    elif len(counter) > max_categories:
+        if "__other__" in counter:
+            # Keep literal "__other__" separate from genuine overflow tail
+            kept = dict(counter.most_common(max_categories))
+            overflow_count = sum(counter.values()) - sum(kept.values())
+            counts = dict(sorted(kept.items()))
+        else:
+            top_items = counter.most_common(max(1, max_categories - 1))
+            kept = dict(top_items)
+            kept["__other__"] = sum(counter.values()) - sum(kept.values())
+            counts = dict(sorted(kept.items()))
     else:
         counts = dict(sorted(counter.items()))
 
@@ -184,6 +212,7 @@ def summarize_categorical_values(
         valid_count=valid,
         missing_count=missing,
         counts=counts,
+        overflow_count=overflow_count,
     )
 
 
@@ -207,9 +236,40 @@ class TabularNumericInputAdapter:
 
     adapter_name: str = "tabular_numeric"
 
-    def __init__(self, *, max_features: int = 128, num_bins: int = 10) -> None:
+    def __init__(
+        self,
+        *,
+        max_features: int = 128,
+        num_bins: int = 10,
+        allow_raw_categorical_keys: bool = False,
+        allowed_categorical_features: Sequence[str] | Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
         self.max_features = max_features
         self.num_bins = num_bins
+        self.allow_raw_categorical_keys = allow_raw_categorical_keys
+        self.allowed_categorical_features = allowed_categorical_features
+
+    def _categorical_policy(
+        self,
+        feature_name: str,
+        ref_feat: NumericFeatureSummary | CategoricalFeatureSummary | None,
+    ) -> tuple[list[str] | None, list[str] | None, bool]:
+        ref_cats = (
+            list(ref_feat.counts.keys())
+            if isinstance(ref_feat, CategoricalFeatureSummary)
+            else None
+        )
+        allowed_vals: list[str] | None = None
+        redact = not self.allow_raw_categorical_keys
+        if isinstance(self.allowed_categorical_features, Mapping):
+            if feature_name in self.allowed_categorical_features:
+                allowed_vals = [str(v) for v in self.allowed_categorical_features[feature_name]]
+                redact = False
+        elif self.allowed_categorical_features is not None and feature_name in set(
+            self.allowed_categorical_features
+        ):
+            redact = False
+        return ref_cats, allowed_vals, redact
 
     def summarize_inputs(
         self,
@@ -237,7 +297,14 @@ class TabularNumericInputAdapter:
                     ref = ref_feats.get(input_name)
                     edges = ref.bin_edges if isinstance(ref, NumericFeatureSummary) else None
                     if np.issubdtype(raw.dtype, np.str_) or raw.dtype == np.object_:
-                        features[input_name] = summarize_categorical_values(input_name, raw)
+                        ref_cats, allowed_vals, redact = self._categorical_policy(input_name, ref)
+                        features[input_name] = summarize_categorical_values(
+                            input_name,
+                            raw,
+                            reference_categories=ref_cats,
+                            allowed_values=allowed_vals,
+                            redact_unapproved=redact,
+                        )
                     else:
                         features[input_name] = summarize_numeric_values(
                             input_name,
@@ -296,10 +363,17 @@ class TabularNumericInputAdapter:
                     break
             elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
                 sample_counts.append(len(raw))
-                # Try converting Python list to array/sequences cleanly
                 first_non_null = next((x for x in raw if x is not None), None)
                 if isinstance(first_non_null, (str, bool)):
-                    features[input_name] = summarize_categorical_values(input_name, raw)
+                    ref = ref_feats.get(input_name)
+                    ref_cats, allowed_vals, redact = self._categorical_policy(input_name, ref)
+                    features[input_name] = summarize_categorical_values(
+                        input_name,
+                        raw,
+                        reference_categories=ref_cats,
+                        allowed_values=allowed_vals,
+                        redact_unapproved=redact,
+                    )
                 elif isinstance(first_non_null, Sequence):
                     arr = np.asarray(raw, dtype=np.float64)
                     shapes_meta[input_name] = list(arr.shape)
@@ -449,14 +523,39 @@ class ImageStatsInputAdapter:
         )
 
 
+def _infer_sequence_rank(value: Any) -> int:
+    if isinstance(value, np.ndarray):
+        return int(value.ndim)
+    rank = 0
+    cur = value
+    while isinstance(cur, Sequence) and not isinstance(cur, (str, bytes, bytearray)):
+        rank += 1
+        if not cur or rank >= 5:
+            break
+        cur = cur[0]
+    return rank
+
+
 class AutoInputSummaryAdapter:
     """Automatic dispatcher delegating 4D tensors to ImageStatsInputAdapter and <=2D to Tabular."""
 
     adapter_name: str = "auto_input"
 
-    def __init__(self, *, num_bins: int = 10, max_features: int = 128) -> None:
+    def __init__(
+        self,
+        *,
+        num_bins: int = 10,
+        max_features: int = 128,
+        allow_raw_categorical_keys: bool = False,
+        allowed_categorical_features: Sequence[str] | Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
         self._image = ImageStatsInputAdapter(num_bins=num_bins)
-        self._tabular = TabularNumericInputAdapter(max_features=max_features, num_bins=num_bins)
+        self._tabular = TabularNumericInputAdapter(
+            max_features=max_features,
+            num_bins=num_bins,
+            allow_raw_categorical_keys=allow_raw_categorical_keys,
+            allowed_categorical_features=allowed_categorical_features,
+        )
 
     def summarize_inputs(
         self,
@@ -466,12 +565,14 @@ class AutoInputSummaryAdapter:
         reference_summary: InputBatchSummary | None = None,
     ) -> InputBatchSummary:
         has_4d = False
-        for val in inputs.values():
-            arr = val if isinstance(val, np.ndarray) else None
-            if arr is not None and arr.ndim == 4:
-                has_4d = True
-                break
-        if io_spec is not None and any(len(s.shape) == 4 for s in io_spec.inputs):
+        if reference_summary is not None and reference_summary.adapter_name == "image_stats":
+            has_4d = True
+        if not has_4d:
+            for val in inputs.values():
+                if _infer_sequence_rank(val) == 4:
+                    has_4d = True
+                    break
+        if not has_4d and io_spec is not None and any(len(s.shape) == 4 for s in io_spec.inputs):
             has_4d = True
 
         if has_4d:
@@ -578,10 +679,106 @@ class OutputSummaryAdapter(Protocol):
         """Extract compact privacy-safe predicted labels/scalars for delayed label joining."""
 
 
+def _extract_finite_rows_with_indices(
+    outputs: Mapping[str, Any],
+    *,
+    flatten_extra_dims: bool = False,
+) -> tuple[list[int], np.ndarray]:
+    """Return original sample indices paired with finite 2D rows (handles scalars & None items)."""
+    if not outputs:
+        return [], np.empty((0, 0), dtype=np.float64)
+    primary = next(iter(outputs.values()))
+    if primary is None:
+        return [], np.empty((0, 0), dtype=np.float64)
+
+    if isinstance(primary, Sequence) and not isinstance(primary, (str, bytes)):
+        seq = list(primary)
+        if not seq:
+            return [], np.empty((0, 0), dtype=np.float64)
+        valid_rows: list[np.ndarray] = []
+        indices: list[int] = []
+        for idx, item in enumerate(seq):
+            if item is None:
+                continue
+            row_arr = np.asarray(item, dtype=np.float64).reshape(-1)
+            if row_arr.size == 0 or not np.all(np.isfinite(row_arr)):
+                continue
+            valid_rows.append(row_arr)
+            indices.append(idx)
+        if not valid_rows:
+            return [], np.empty((0, 0), dtype=np.float64)
+        return indices, np.stack(valid_rows, axis=0)
+
+    arr = np.asarray(primary, dtype=np.float64)
+    if arr.ndim == 0:
+        arr = arr.reshape(1, 1)
+    elif arr.ndim == 1:
+        arr = arr.reshape(-1, 1)
+    elif flatten_extra_dims and arr.ndim > 2:
+        arr = arr.reshape(arr.shape[0], -1)
+    if arr.shape[0] == 0:
+        return [], np.empty((0, arr.shape[1] if arr.ndim > 1 else 0), dtype=np.float64)
+
+    indices = []
+    valid_rows = []
+    for idx in range(arr.shape[0]):
+        row = arr[idx].reshape(-1) if flatten_extra_dims else arr[idx]
+        if row.size == 0 or not np.all(np.isfinite(row)):
+            continue
+        indices.append(idx)
+        valid_rows.append(row)
+    if not valid_rows:
+        return [], np.empty((0, arr.shape[1] if arr.ndim > 1 else 0), dtype=np.float64)
+    return indices, np.stack(valid_rows, axis=0)
+
+
+def _resolve_classification_probs(
+    matrix: np.ndarray,
+    *,
+    output_format: Literal["auto", "logits", "probabilities"] = "auto",
+) -> tuple[np.ndarray, bool]:
+    """Decode finite classification matrix uniformly across summaries and delayed outcomes."""
+    if output_format == "probabilities":
+        is_prob = True
+    elif output_format == "logits":
+        is_prob = False
+    else:
+        is_prob = _looks_like_probabilities(matrix)
+
+    if matrix.shape[1] == 1:
+        col0 = np.clip(matrix[:, 0], -60.0, 60.0) if not is_prob else matrix[:, 0]
+        p1 = matrix[:, 0] if is_prob else (1.0 / (1.0 + np.exp(-col0)))
+        probs = np.stack([1.0 - p1, p1], axis=1)
+    else:
+        probs = matrix if is_prob else _stable_softmax(matrix)
+    return probs, is_prob
+
+
+def _resolve_multilabel_probs(
+    matrix: np.ndarray,
+    *,
+    output_format: Literal["auto", "logits", "probabilities"] = "auto",
+) -> tuple[np.ndarray, bool]:
+    """Decode finite multilabel matrix uniformly across summaries and delayed outcomes."""
+    if output_format == "probabilities":
+        is_prob = True
+    elif output_format == "logits":
+        is_prob = False
+    else:
+        is_prob = bool(np.all(matrix >= -1e-6) and np.all(matrix <= 1.0 + 1e-6))
+    probs = matrix if is_prob else (1.0 / (1.0 + np.exp(-np.clip(matrix, -60.0, 60.0))))
+    return probs, is_prob
+
+
 class ClassificationOutputAdapter:
     """Output summary adapter for binary and multiclass classification (logits or probabilities)."""
 
     adapter_name: str = "classification"
+
+    def __init__(
+        self, *, output_format: Literal["auto", "logits", "probabilities"] = "auto"
+    ) -> None:
+        self.output_format: Literal["auto", "logits", "probabilities"] = output_format
 
     def summarize_outputs(
         self,
@@ -605,12 +802,7 @@ class ClassificationOutputAdapter:
                 non_finite_count=non_finite_count,
             )
 
-        is_prob = _looks_like_probabilities(valid_arr)
-        if valid_arr.shape[1] == 1:
-            p1 = valid_arr[:, 0] if is_prob else (1.0 / (1.0 + np.exp(-valid_arr[:, 0])))
-            probs = np.stack([1.0 - p1, p1], axis=1)
-        else:
-            probs = valid_arr if is_prob else _stable_softmax(valid_arr)
+        probs, is_prob = _resolve_classification_probs(valid_arr, output_format=self.output_format)
 
         pred_indices = np.argmax(probs, axis=1)
         max_probs = np.max(probs, axis=1)
@@ -665,42 +857,20 @@ class ClassificationOutputAdapter:
         task: str = "classification",
         class_labels: Sequence[str] | None = None,
     ) -> list[PredictionOutcomeItem]:
-        if not outputs:
+        indices, matrix = _extract_finite_rows_with_indices(outputs)
+        if not indices:
             return []
-        raw = next(iter(outputs.values()))
-        if raw is None:
-            return []
-        arr = np.asarray(raw, dtype=np.float64)
-        if arr.ndim == 1:
-            arr = arr.reshape(-1, 1)
-        if arr.shape[0] == 0:
-            return []
+        probs, _ = _resolve_classification_probs(matrix, output_format=self.output_format)
 
         items: list[PredictionOutcomeItem] = []
-        for idx in range(arr.shape[0]):
-            row = arr[idx]
-            if not np.all(np.isfinite(row)):
-                continue
-            if row.shape[0] == 1:
-                p1 = float(row[0]) if 0.0 <= row[0] <= 1.0 else float(1.0 / (1.0 + np.exp(-row[0])))
-                probs = np.array([1.0 - p1, p1], dtype=np.float64)
-            else:
-                row_sum = float(np.sum(row))
-                if (
-                    np.all(row >= -1e-6)
-                    and np.all(row <= 1.0 + 1e-6)
-                    and abs(row_sum - 1.0) <= 1e-3
-                ):
-                    probs = row
-                else:
-                    probs = _stable_softmax(row.reshape(1, -1))[0]
-            cls_idx = int(np.argmax(probs))
+        for idx, prob_row in zip(indices, probs, strict=True):
+            cls_idx = int(np.argmax(prob_row))
             pred_val: int | str = (
                 str(class_labels[cls_idx])
                 if class_labels is not None and 0 <= cls_idx < len(class_labels)
                 else cls_idx
             )
-            conf = float(np.clip(probs[cls_idx], 0.0, 1.0))
+            conf = float(np.clip(prob_row[cls_idx], 0.0, 1.0))
             items.append(
                 PredictionOutcomeItem(
                     sample_index=idx,
@@ -717,8 +887,14 @@ class MultilabelOutputAdapter:
 
     adapter_name: str = "multilabel"
 
-    def __init__(self, *, threshold: float = 0.5) -> None:
+    def __init__(
+        self,
+        *,
+        threshold: float = 0.5,
+        output_format: Literal["auto", "logits", "probabilities"] = "auto",
+    ) -> None:
         self.threshold = threshold
+        self.output_format: Literal["auto", "logits", "probabilities"] = output_format
 
     def summarize_outputs(
         self,
@@ -742,8 +918,7 @@ class MultilabelOutputAdapter:
                 non_finite_count=non_finite_count,
             )
 
-        is_prob = bool(np.all(valid_arr >= -1e-6) and np.all(valid_arr <= 1.0 + 1e-6))
-        probs = valid_arr if is_prob else (1.0 / (1.0 + np.exp(-np.clip(valid_arr, -60.0, 60.0))))
+        probs, is_prob = _resolve_multilabel_probs(valid_arr, output_format=self.output_format)
         binary_preds = (probs >= self.threshold).astype(int)
 
         pos_counts: dict[str, int] = {}
@@ -799,28 +974,19 @@ class MultilabelOutputAdapter:
         class_labels: Sequence[str] | None = None,
     ) -> list[PredictionOutcomeItem]:
         _ = class_labels
-        if not outputs:
+        indices, matrix = _extract_finite_rows_with_indices(outputs)
+        if not indices:
             return []
-        raw = next(iter(outputs.values()))
-        if raw is None:
-            return []
-        arr = np.asarray(raw, dtype=np.float64)
-        if arr.ndim == 1:
-            arr = arr.reshape(-1, 1)
+        probs, _ = _resolve_multilabel_probs(matrix, output_format=self.output_format)
         items: list[PredictionOutcomeItem] = []
-        for idx in range(arr.shape[0]):
-            row = arr[idx]
-            if not np.all(np.isfinite(row)):
-                continue
-            is_prob = bool(np.all(row >= -1e-6) and np.all(row <= 1.0 + 1e-6))
-            probs = row if is_prob else (1.0 / (1.0 + np.exp(-np.clip(row, -60.0, 60.0))))
-            flags = [int(p >= self.threshold) for p in probs.tolist()]
+        for idx, prob_row in zip(indices, probs, strict=True):
+            flags = [int(p >= self.threshold) for p in prob_row.tolist()]
             items.append(
                 PredictionOutcomeItem(
                     sample_index=idx,
                     task=task,
                     predicted_value=flags,
-                    confidence=float(np.clip(np.mean(probs), 0.0, 1.0)),
+                    confidence=float(np.clip(np.mean(prob_row), 0.0, 1.0)),
                 )
             )
         return items
@@ -876,19 +1042,9 @@ class RegressionOutputAdapter:
         class_labels: Sequence[str] | None = None,
     ) -> list[PredictionOutcomeItem]:
         _ = class_labels
-        if not outputs:
-            return []
-        raw = next(iter(outputs.values()))
-        if raw is None:
-            return []
-        arr = np.asarray(raw, dtype=np.float64)
-        if arr.ndim == 1:
-            arr = arr.reshape(-1, 1)
+        indices, matrix = _extract_finite_rows_with_indices(outputs)
         items: list[PredictionOutcomeItem] = []
-        for idx in range(arr.shape[0]):
-            row = arr[idx]
-            if not np.all(np.isfinite(row)):
-                continue
+        for idx, row in zip(indices, matrix, strict=True):
             pred_val: float | list[float] = (
                 float(row[0]) if row.shape[0] == 1 else [float(x) for x in row.tolist()]
             )
@@ -952,19 +1108,9 @@ class GenericTensorOutputAdapter:
         class_labels: Sequence[str] | None = None,
     ) -> list[PredictionOutcomeItem]:
         _ = class_labels
-        if not outputs:
-            return []
-        raw = next(iter(outputs.values()))
-        if raw is None:
-            return []
-        arr = np.asarray(raw, dtype=np.float64)
-        if arr.ndim == 1:
-            arr = arr.reshape(-1, 1)
+        indices, matrix = _extract_finite_rows_with_indices(outputs, flatten_extra_dims=True)
         items: list[PredictionOutcomeItem] = []
-        for idx in range(arr.shape[0]):
-            flat_row = arr[idx].reshape(-1)
-            if not np.all(np.isfinite(flat_row)):
-                continue
+        for idx, flat_row in zip(indices, matrix, strict=True):
             val = float(flat_row[0]) if flat_row.size == 1 else float(np.linalg.norm(flat_row))
             items.append(PredictionOutcomeItem(sample_index=idx, task=task, predicted_value=val))
         return items
@@ -1067,6 +1213,48 @@ class ClassificationPerformanceAdapter:
         )
 
 
+def _parse_binary_matrix(rows: Sequence[Any], *, name: str) -> np.ndarray:
+    """Validate non-empty uniform 2D binary 0/1 integer rows prior to NumPy casting."""
+    if isinstance(rows, np.ndarray):
+        if rows.ndim != 2 or rows.shape[0] == 0 or rows.shape[1] == 0:
+            raise MonitoringError(f"Multilabel {name} must be a non-empty 2D binary matrix.")
+        if np.issubdtype(rows.dtype, np.bool_) or not np.issubdtype(rows.dtype, np.integer):
+            raise MonitoringError(
+                f"Multilabel {name} entries must be integer 0/1 values, got dtype {rows.dtype}."
+            )
+        if not np.all((rows == 0) | (rows == 1)):
+            raise MonitoringError(f"Multilabel {name} entries must be binary (0 or 1).")
+        return rows.astype(int)
+
+    parsed_rows: list[list[int]] = []
+    width: int | None = None
+    for row in rows:
+        if isinstance(row, (str, bytes)) or not isinstance(row, Sequence):
+            raise MonitoringError(f"Multilabel {name} rows must be sequences of 0/1.")
+        row_list = list(row)
+        if not row_list:
+            raise MonitoringError(f"Multilabel {name} rows cannot be empty.")
+        if width is None:
+            width = len(row_list)
+        elif len(row_list) != width:
+            raise MonitoringError(f"Multilabel {name} contains ragged row widths.")
+        clean_row: list[int] = []
+        for entry in row_list:
+            if isinstance(entry, bool) or not isinstance(entry, (int, np.integer)):
+                raise MonitoringError(
+                    f"Multilabel {name} entries must be binary integers (0 or 1), got {entry!r}."
+                )
+            val = int(entry)
+            if val not in (0, 1):
+                raise MonitoringError(f"Multilabel {name} entries must be 0 or 1, got {val}.")
+            clean_row.append(val)
+        parsed_rows.append(clean_row)
+
+    if not parsed_rows:
+        raise MonitoringError(f"Multilabel {name} cannot be empty.")
+    return np.asarray(parsed_rows, dtype=int)
+
+
 class MultilabelPerformanceAdapter:
     """Computes subset accuracy, Hamming accuracy, and micro/macro F1 for multilabel tasks."""
 
@@ -1082,11 +1270,11 @@ class MultilabelPerformanceAdapter:
         _ = class_labels
         if len(y_true) != len(y_pred) or not y_true:
             raise MonitoringError("Matched non-empty y_true and y_pred are required.")
-        yt = np.asarray(y_true, dtype=int)
-        yp = np.asarray(y_pred, dtype=int)
-        if yt.shape != yp.shape or yt.ndim != 2:
+        yt = _parse_binary_matrix(y_true, name="y_true")
+        yp = _parse_binary_matrix(y_pred, name="y_pred")
+        if yt.shape != yp.shape:
             raise MonitoringError(
-                f"Multilabel y_true {yt.shape} and y_pred {yp.shape} must match as 2D binary matrices."  # noqa: E501
+                f"Multilabel y_true {yt.shape} and y_pred {yp.shape} must have matching shapes."
             )
 
         exact_match = float(np.mean(np.all(yt == yp, axis=1)))
@@ -1152,30 +1340,74 @@ class RegressionPerformanceAdapter:
             raise MonitoringError("Regression labels or predictions contain non-finite values.")
 
         diff = yt - yp
-        mae = float(np.mean(np.abs(diff)))
-        mse = float(np.mean(diff**2))
-        rmse = float(np.sqrt(mse))
-        target_std = float(np.std(yt, ddof=0))
+        if not np.all(np.isfinite(diff)):
+            raise MonitoringError("Residual difference overflowed float64 range.")
 
         warnings: list[str] = []
+        abs_diff = np.abs(diff)
+        mae = float(np.mean(abs_diff))
+        max_abs_diff = float(np.max(abs_diff)) if abs_diff.size > 0 else 0.0
+        scale = max(max_abs_diff, 1.0)
+        rmse = float(scale * np.sqrt(np.mean((diff / scale) ** 2)))
+        with np.errstate(over="ignore", invalid="ignore"):
+            raw_mse = float(np.mean(diff**2))
+        mse: float | None = raw_mse if math.isfinite(raw_mse) else None
+        if mse is None:
+            warnings.append("MSE exceeded float64 range and was recorded as None.")
+
+        yt_mat = yt.reshape(yt.shape[0], -1) if yt.ndim >= 2 else yt.reshape(-1, 1)
+        yp_mat = yp.reshape(yp.shape[0], -1) if yp.ndim >= 2 else yp.reshape(-1, 1)
+        col_means = np.mean(yt_mat, axis=0, keepdims=True)
+        centered_yt = yt_mat - col_means
+        col_max = max(float(np.max(np.abs(centered_yt))) if centered_yt.size else 0.0, 1.0)
+        target_std = float(col_max * np.sqrt(np.mean((centered_yt / col_max) ** 2)))
+        if not (math.isfinite(mae) and math.isfinite(rmse) and math.isfinite(target_std)):
+            raise MonitoringError("Regression metrics overflowed float64 representation.")
+
         r2_val: float | None = None
         r2_computable = False
-        n = int(yt.shape[0])
+        n = int(yt_mat.shape[0])
         if n < 2:
             warnings.append("R2 requires at least 2 samples; marked None.")
         else:
-            ss_res = float(np.sum(diff**2))
-            ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
-            if ss_tot <= 1e-12:
+            col_r2s: list[float] = []
+            const_cols = 0
+            for j in range(yt_mat.shape[1]):
+                y_col = yt_mat[:, j]
+                p_col = yp_mat[:, j]
+                centered_col = y_col - np.mean(y_col)
+                res_col = y_col - p_col
+                col_scale = max(
+                    float(np.max(np.abs(centered_col))),
+                    float(np.max(np.abs(res_col))),
+                    1.0,
+                )
+                norm_tot = float(np.sum((centered_col / col_scale) ** 2))
+                raw_tot_check = float(np.sum(np.abs(centered_col)))
+                if raw_tot_check <= 1e-12 or norm_tot <= 0.0:
+                    const_cols += 1
+                    continue
+                norm_res = float(np.sum((res_col / col_scale) ** 2))
+                col_r2s.append(1.0 - (norm_res / norm_tot))
+
+            if not col_r2s:
                 warnings.append("Ground-truth target variance is zero; R2 is undefined (None).")
             else:
-                r2_val = round(1.0 - (ss_res / ss_tot), 6)
-                r2_computable = True
+                if const_cols > 0:
+                    warnings.append(
+                        f"Excluded {const_cols} zero-variance target(s) from R2 aggregation."
+                    )
+                r2_mean = float(np.mean(col_r2s))
+                if math.isfinite(r2_mean):
+                    r2_val = round(r2_mean, 6)
+                    r2_computable = True
+                else:
+                    warnings.append("R2 overflowed float64 representation; marked None.")
 
         return (
             {
                 "mae": round(mae, 6),
-                "mse": round(mse, 6),
+                "mse": round(mse, 6) if mse is not None else None,
                 "rmse": round(rmse, 6),
                 "r2": r2_val,
                 "r2_computable": r2_computable,

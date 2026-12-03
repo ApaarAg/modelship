@@ -222,6 +222,40 @@ def test_monitor_cli_end_to_end_live_service_and_sdk(tmp_path: Path) -> None:
         assert drift_res.exit_code == 0, drift_res.output
         drift_list = json.loads(drift_res.stdout)
         assert len(drift_list) == 2
+        assert {d["scope"] for d in drift_list} == {"INPUT", "PREDICTION"}
+        for d in drift_list:
+            assert d["status"] in ("NORMAL", "WARNING", "CRITICAL")
+            assert d["sample_count"] == 4
+            assert d["deployment_id"] == dep_id
+            assert d["release_id"] == ctx["rel"].release_id
+
+        # Status --url without --database-url works without touching local DB
+        url_only_st = runner.invoke(app, ["monitor", "status", "--url", base_url, "--json"])
+        assert url_only_st.exit_code == 0, url_only_st.output
+        st_json = json.loads(url_only_st.stdout)
+        assert st_json["ready"] is True
+        assert st_json["open_alert_count"] is None
+
+        # Drift --persist with MODELSHIP_SERVE_DATABASE_URL resolves env DB without --database-url
+        env_drift = runner.invoke(
+            app,
+            [
+                "monitor",
+                "drift",
+                "--reference",
+                str(ref_path),
+                "--url",
+                base_url,
+                "--min-samples",
+                "4",
+                "--persist",
+                "--json",
+            ],
+            env={"MODELSHIP_SERVE_DATABASE_URL": db_url},
+        )
+        assert env_drift.exit_code == 0, env_drift.output
+        env_drift_list = json.loads(env_drift.stdout)
+        assert all(d["deployment_id"] == dep_id for d in env_drift_list)
 
         # 5. mship monitor report + alerts + SDK parity
         rep_out = tmp_path / "report.json"

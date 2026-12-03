@@ -29,7 +29,7 @@ def validate_and_normalize_label(
     *,
     task: str,
     class_labels: Sequence[str] | None = None,
-) -> int | float | str | list[int]:
+) -> int | float | str | list[int] | list[float]:
     """Validate and normalize one delayed ground-truth label against ``task``."""
     norm_task = task.strip().lower()
     if "multilabel" in norm_task or "multi_label" in norm_task:
@@ -59,6 +59,25 @@ def validate_and_normalize_label(
         return normalized
 
     if "regress" in norm_task:
+        if isinstance(raw_label, Sequence) and not isinstance(raw_label, (str, bytes, bytearray)):
+            if not raw_label:
+                raise MonitoringError("Regression target vector cannot be empty.")
+            vec: list[float] = []
+            for entry in raw_label:
+                if isinstance(entry, bool):
+                    raise MonitoringError("Regression target vector entries cannot be boolean.")
+                try:
+                    num = float(entry)
+                except (TypeError, ValueError) as exc:
+                    raise MonitoringError(
+                        f"Invalid numeric entry in regression target vector: {entry!r}"
+                    ) from exc
+                if not math.isfinite(num):
+                    raise MonitoringError(
+                        f"Regression target vector entries must be finite, got {entry!r}."
+                    )
+                vec.append(num)
+            return vec
         if isinstance(raw_label, bool):
             raise MonitoringError("Regression target cannot be boolean.")
         try:
@@ -115,36 +134,74 @@ def ingest_ground_truth_labels(
     try:
         normalized_inputs = list(labels)
         if validate_against_deployment:
-            from modelship.deploy.db import PredictionORM
+            from sqlalchemy import select
 
-            cache_pred_dep: dict[str, tuple[str, list[str] | None]] = {}
+            from modelship.deploy.db import PredictionORM
+            from modelship.monitor.db import GroundTruthLabelORM, PredictionOutcomeORM
+
+            cache_dep: dict[str, dict[str, Any]] = {}
             validated: list[GroundTruthLabelInput] = []
+            seen_pairs: set[tuple[str, int]] = set()
             with mon_repo.session_factory() as session:
                 for item in normalized_inputs:
-                    if item.prediction_id not in cache_pred_dep:
-                        pred_row = session.get(PredictionORM, item.prediction_id)
-                        if pred_row is None:
-                            raise MonitoringError(
-                                f"Unknown prediction_id '{item.prediction_id}'; "
-                                "cannot attach label.",
-                                details={"prediction_id": item.prediction_id},
-                            )
-                        dep_rec = mon_repo.get_deployment(pred_row.deployment_id)
-                        meta = dep_rec.deployment_metadata if dep_rec is not None else {}
-                        task_name = str(meta.get("task", "classification"))
-                        raw_classes = meta.get("class_labels")
-                        cls_list = (
-                            [str(c) for c in raw_classes] if isinstance(raw_classes, list) else None
+                    pred_row = session.get(PredictionORM, item.prediction_id)
+                    if pred_row is None:
+                        raise MonitoringError(
+                            f"Unknown prediction_id '{item.prediction_id}'; cannot attach label.",
+                            details={"prediction_id": item.prediction_id},
                         )
-                        cache_pred_dep[item.prediction_id] = (task_name, cls_list)
+                    if item.sample_index >= pred_row.batch_size:
+                        raise MonitoringError(
+                            f"sample_index={item.sample_index} exceeds recorded prediction "
+                            f"batch_size={pred_row.batch_size} for '{item.prediction_id}'.",
+                            details={
+                                "prediction_id": item.prediction_id,
+                                "batch_size": pred_row.batch_size,
+                            },
+                        )
 
-                    task_name, cls_list = cache_pred_dep[item.prediction_id]
+                    pair = (item.prediction_id, item.sample_index)
+                    if skip_duplicates:
+                        if pair in seen_pairs:
+                            continue
+                        dup = session.scalars(
+                            select(GroundTruthLabelORM).where(
+                                GroundTruthLabelORM.prediction_id == item.prediction_id,
+                                GroundTruthLabelORM.sample_index == item.sample_index,
+                            )
+                        ).first()
+                        if dup is not None:
+                            seen_pairs.add(pair)
+                            continue
+                    seen_pairs.add(pair)
+
+                    if pred_row.deployment_id not in cache_dep:
+                        dep_rec = mon_repo.get_deployment(pred_row.deployment_id)
+                        cache_dep[pred_row.deployment_id] = (
+                            dict(dep_rec.deployment_metadata) if dep_rec is not None else {}
+                        )
+                    meta = cache_dep[pred_row.deployment_id]
+
+                    outcome_row = session.get(
+                        PredictionOutcomeORM, (item.prediction_id, item.sample_index)
+                    )
+                    task_name = (
+                        outcome_row.task
+                        if outcome_row is not None
+                        else str(meta.get("task", "classification"))
+                    )
+                    raw_classes = meta.get("class_labels")
+                    cls_list = (
+                        [str(c) for c in raw_classes] if isinstance(raw_classes, list) else None
+                    )
                     norm_label = validate_and_normalize_label(
                         item.true_label,
                         task=task_name,
                         class_labels=cls_list,
                     )
                     validated.append(item.model_copy(update={"true_label": norm_label}))
+            if skip_duplicates and not validated:
+                return []
             normalized_inputs = validated
 
         return mon_repo.add_ground_truth_labels(
@@ -263,7 +320,6 @@ def evaluate_deployment_performance(
                 details={"deployment_id": deployment_id},
             )
         meta = dep_rec.deployment_metadata
-        resolved_task = task or str(meta.get("task", "classification"))
         resolved_labels = (
             list(class_labels)
             if class_labels is not None
@@ -274,6 +330,16 @@ def evaluate_deployment_performance(
             )
         )
         pairs = mon_repo.fetch_labeled_prediction_pairs(deployment_id, since=since, until=until)
+        outcome_task = next(
+            (out.task for _, out, _ in pairs if out is not None and out.task),
+            None,
+        )
+        resolved_task = (
+            task
+            or (str(meta["task"]) if meta.get("task") else None)
+            or outcome_task
+            or "classification"
+        )
         y_true: list[Any] = []
         y_pred: list[Any] = []
         skipped = 0
