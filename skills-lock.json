@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "agent-desktop": {
+      "commit": "11e4b24beec815256736fb7df062cb6d7b4df6da",
+      "computedHash": "dea6af5051391487ed0b0d89de88047d987285f49d2b82c676047cc263d17581",
+      "skillPath": "skills/agent-desktop/SKILL.md",
+      "source": "vercel-labs/agent-desktop",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

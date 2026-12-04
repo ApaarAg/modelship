@@ -1,0 +1,6 @@
+{
+  "name": "ModelShip — Ship Intelligence, Not Just Models",
+  "description": "Developer-first ML Release Engineering Platform taking machine-learning models from experimentation to production-ready releases.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
