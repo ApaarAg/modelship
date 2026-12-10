@@ -9,6 +9,7 @@ from modelship.control_plane.dependencies import (
     get_cp_state,
     require_session_factory,
 )
+from modelship.control_plane.repositories.approval_repo import ApprovalRequestRepository
 from modelship.control_plane.repositories.audit_repo import AuditLogRepository
 from modelship.control_plane.repositories.job_repo import JobRepository
 from modelship.control_plane.repositories.metadata_repo import ControlPlaneMetadataRepository
@@ -23,6 +24,7 @@ from modelship.control_plane.services.monitoring_service import MonitoringServic
 from modelship.control_plane.services.release_service import ReleaseService
 from modelship.control_plane.services.rollback_service import RollbackService
 from modelship.deploy.repository import DeploymentRepository
+from modelship.receipts.models import AuthorizationPolicy
 
 
 def build_artifact_store(state: ControlPlaneState) -> ArtifactStore:
@@ -71,6 +73,12 @@ def get_candidate_service(
     )
 
 
+def _server_auth_policy(state: ControlPlaneState) -> AuthorizationPolicy:
+    mode = state.settings.authorization_policy_mode
+    distinct = state.settings.require_distinct_approver if mode == "team" else False
+    return AuthorizationPolicy(mode=mode, require_distinct_approver=distinct)
+
+
 def get_release_service(
     state: ControlPlaneState = Depends(get_cp_state),  # noqa: B008
 ) -> ReleaseService:
@@ -84,6 +92,9 @@ def get_release_service(
         audit_service=audit,
         keys_dir=state.keys_dir,
         trust_policy_path=state.trust_policy_path,
+        deployment_repo=DeploymentRepository(sf),
+        approval_repo=ApprovalRequestRepository(sf),
+        authorization_policy=_server_auth_policy(state),
     )
 
 
@@ -141,4 +152,6 @@ def get_rollback_service(
         trust_policy_path=state.trust_policy_path,
         rollback_lock=state.rollback_lock,
         runtime_controller=state.runtime_controller,
+        approval_repo=ApprovalRequestRepository(sf),
+        authorization_policy=_server_auth_policy(state),
     )

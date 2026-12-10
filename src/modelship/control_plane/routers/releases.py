@@ -5,6 +5,8 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from modelship.control_plane.dependencies import enforce_write_rate_limit
 from modelship.control_plane.pagination import PaginatedResponse, PaginationParams
 from modelship.control_plane.schemas.releases import (
+    ApprovalRequestItem,
+    CreatePromotionRequestBody,
     CreateReleaseRequest,
     PromoteReleaseRequest,
     PromotionItem,
@@ -127,6 +129,30 @@ def verify_release(
         request_id=getattr(request.state, "request_id", ""),
     )
     return ReleaseVerificationResponse.model_validate(res)
+
+
+@router.post(
+    "/releases/{release_id}/promotion-requests",
+    response_model=ApprovalRequestItem,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(enforce_write_rate_limit)],
+)
+def create_promotion_request(
+    request: Request,
+    release_id: str,
+    payload: CreatePromotionRequestBody,
+    actor: AuthenticatedActor = Depends(require_permission(Permission.RELEASES_CREATE)),  # noqa: B008
+    service: ReleaseService = Depends(get_release_service),  # noqa: B008
+) -> ApprovalRequestItem:
+    row = service.request_promotion(
+        release_id,
+        payload,
+        actor_id=actor.user_id,
+        actor_username=actor.username,
+        actor_role=actor.role,
+        request_id=getattr(request.state, "request_id", ""),
+    )
+    return ApprovalRequestItem.model_validate(row)
 
 
 @router.post(

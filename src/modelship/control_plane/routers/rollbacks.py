@@ -4,8 +4,10 @@ from fastapi import APIRouter, Depends, Query, Request, status
 
 from modelship.control_plane.dependencies import enforce_write_rate_limit
 from modelship.control_plane.pagination import PaginatedResponse, PaginationParams
+from modelship.control_plane.schemas.releases import ApprovalRequestItem
 from modelship.control_plane.schemas.rollbacks import (
     AuthorizeRollbackRequest,
+    CreateRollbackRequestBody,
     ExecuteRollbackRequest,
     RollbackItem,
 )
@@ -16,6 +18,7 @@ from modelship.control_plane.services.rollback_service import RollbackService
 
 router = APIRouter(prefix="/v1/rollbacks", tags=["rollbacks"])
 
+_DEP_RB_REQ = require_permission(Permission.DEPLOYMENTS_MANAGE)
 _DEP_RB_AUTH = require_permission(Permission.ROLLBACKS_AUTHORIZE)
 _DEP_RB_EXEC = require_permission(Permission.ROLLBACKS_EXECUTE)
 _DEP_RB_READ = require_permission(Permission.ROLLBACKS_READ)
@@ -34,6 +37,28 @@ def list_rollbacks(
         execution_status=execution_status,
         pagination=pagination,
     )
+
+
+@router.post(
+    "/requests",
+    response_model=ApprovalRequestItem,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(enforce_write_rate_limit)],
+)
+def request_rollback(
+    request: Request,
+    payload: CreateRollbackRequestBody,
+    actor: AuthenticatedActor = Depends(_DEP_RB_REQ),  # noqa: B008
+    service: RollbackService = Depends(get_rollback_service),  # noqa: B008
+) -> ApprovalRequestItem:
+    row = service.request_rollback(
+        payload,
+        actor_id=actor.user_id,
+        actor_username=actor.username,
+        actor_role=actor.role,
+        request_id=getattr(request.state, "request_id", ""),
+    )
+    return ApprovalRequestItem.model_validate(row)
 
 
 @router.post(

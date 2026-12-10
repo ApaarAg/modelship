@@ -136,6 +136,82 @@ def _apply_activation_under_lock(
     return activated
 
 
+def reconcile_environment_state(
+    *,
+    environment: str,
+    release_id: str | None,
+    promotion_id: str | None = None,
+    deployment_id: str | None = None,
+    output_dir: Path | str | None = None,
+) -> None:
+    """Reconcile legacy ``environments/<env>.json`` pointer with authoritative DB state."""
+    safe_env = _validate_identifier(environment, field_name="environment")
+    root = releases_root(output_dir)
+    with exclusive_file_lock(root / ".releases.lock"):
+        now = datetime.now(tz=UTC).isoformat()
+        env_file = root / "environments" / f"{safe_env}.json"
+        prev_active_id: str | None = None
+        if env_file.is_file():
+            try:
+                env_data = json.loads(env_file.read_text(encoding="utf-8"))
+                prev_active_id = env_data.get("active_release_id")
+            except (OSError, json.JSONDecodeError):
+                prev_active_id = None
+
+        if prev_active_id and prev_active_id != release_id:
+            try:
+                prev_rec = load_release(prev_active_id, output_dir=root)
+                if prev_rec.status == "ACTIVE":
+                    _persist_release_record(
+                        root / prev_rec.release_id,
+                        prev_rec.model_copy(update={"status": "SUPERSEDED", "updated_at": now}),
+                    )
+            except ReleaseError:
+                pass
+
+        if release_id is None:
+            atomic_write_text(
+                env_file,
+                json.dumps(
+                    {
+                        "environment": safe_env,
+                        "active_release_id": None,
+                        "previous_active_release_id": prev_active_id,
+                        "promotion_id": None,
+                        "deployment_id": deployment_id,
+                        "updated_at": now,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ),
+            )
+            return
+
+        rel_rec = load_release(release_id, output_dir=root)
+        if rel_rec.status not in ("ACTIVE", "REVOKED"):
+            rel_rec = rel_rec.model_copy(update={"status": "ACTIVE", "updated_at": now})
+            _persist_release_record(root / rel_rec.release_id, rel_rec)
+        atomic_write_text(
+            env_file,
+            json.dumps(
+                {
+                    "environment": safe_env,
+                    "active_release_id": rel_rec.release_id,
+                    "release_version": rel_rec.release_version,
+                    "receipt_sha256": rel_rec.receipt_sha256,
+                    "previous_active_release_id": (
+                        prev_active_id if prev_active_id != rel_rec.release_id else None
+                    ),
+                    "promotion_id": promotion_id,
+                    "deployment_id": deployment_id,
+                    "updated_at": now,
+                },
+                indent=2,
+                sort_keys=True,
+            ),
+        )
+
+
 def authorize_promotion(
     release_id: str,
     *,
@@ -152,6 +228,7 @@ def authorize_promotion(
     keys_dir: Path | str | None = None,
     trust_policy: TrustPolicy | None = None,
     attestation_verifier: Any | None = None,
+    active_release_override: tuple[str | None, str | None] | None = None,
 ) -> PromotionAuthorization:
     """Create a durable promotion authorization record for a verified release."""
     if not confirm:
@@ -211,9 +288,12 @@ def authorize_promotion(
                 details={"release_id": safe_rel_id, "verification_status": ver_result.status},
             )
 
-        env_info = get_active_release(safe_env, output_dir=output_dir)
-        prev_active_id = env_info.get("active_release_id") if env_info else None
-        prev_promo_id = env_info.get("promotion_id") if env_info else None
+        if active_release_override is not None:
+            prev_active_id, prev_promo_id = active_release_override
+        else:
+            env_info = get_active_release(safe_env, output_dir=output_dir)
+            prev_active_id = env_info.get("active_release_id") if env_info else None
+            prev_promo_id = env_info.get("promotion_id") if env_info else None
 
         _ensure_not_older_than_active(record, prev_active_id, output_dir=output_dir)
 
@@ -343,6 +423,7 @@ def authorize_rollback(
     keys_dir: Path | str | None = None,
     trust_policy: TrustPolicy | None = None,
     attestation_verifier: Any | None = None,
+    active_release_override: tuple[str | None, str | None] | None = None,
 ) -> RollbackAuthorization:
     """Authorize rolling back ``target_environment`` to a previous valid release.
 
@@ -403,9 +484,12 @@ def authorize_rollback(
                 details={"target_release_id": safe_target_id, "status": ver_result.status},
             )
 
-        env_info = get_active_release(safe_env, output_dir=output_dir)
-        current_active_id = env_info.get("active_release_id") if env_info else None
-        prev_promo_id = env_info.get("promotion_id") if env_info else None
+        if active_release_override is not None:
+            current_active_id, prev_promo_id = active_release_override
+        else:
+            env_info = get_active_release(safe_env, output_dir=output_dir)
+            current_active_id = env_info.get("active_release_id") if env_info else None
+            prev_promo_id = env_info.get("promotion_id") if env_info else None
 
         if current_active_id == safe_target_id:
             raise AuthorizationError(

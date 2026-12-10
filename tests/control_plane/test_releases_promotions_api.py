@@ -176,54 +176,61 @@ def test_release_signing_promotion_export_package_and_revocation(tmp_path: Path)
         assert verified.json()["verification"]["signature_trusted"] is True
         assert verified.json()["release_status"] == "VERIFIED"
 
-        # Separation of duties enforced when team mode requested
+        # Separation of duties enforced by server policy: missing or self-approved request rejected
+        self_req = client.post(
+            "/v1/releases/rel-001/promotion-requests",
+            headers=ah,
+            json={"target_environment": "staging", "reason": "Self-requested promotion"},
+        )
+        assert self_req.status_code == 201
         bad_promo = client.post(
             "/v1/releases/rel-001/promotions",
             headers=ah,
             json={
                 "target_environment": "staging",
                 "reason": "Promote to staging",
-                "requested_by": "approver_user",
-                "approved_by": "approver_user",
-                "policy_mode": "team",
-                "require_distinct_approver": True,
+                "approval_request_id": self_req.json()["request_id"],
                 "confirm": True,
             },
         )
         assert bad_promo.status_code in (400, 403)
 
-        # Missing confirm rejected
+        # Operator requests promotion; missing confirm still rejected
+        op_req = client.post(
+            "/v1/releases/rel-001/promotion-requests",
+            headers=oh,
+            json={"target_environment": "staging", "reason": "Operator promotion request"},
+        )
+        assert op_req.status_code == 201
+        op_apr_id = op_req.json()["request_id"]
+
         unconfirmed = client.post(
             "/v1/releases/rel-001/promotions",
             headers=ah,
             json={
                 "target_environment": "staging",
                 "reason": "Promote to staging",
-                "requested_by": "operator_user",
-                "approved_by": "approver_user",
-                "policy_mode": "team",
-                "require_distinct_approver": True,
+                "approval_request_id": op_apr_id,
                 "confirm": False,
             },
         )
         assert unconfirmed.status_code in (400, 403)
 
-        # Valid promotion succeeds -> 201
+        # Valid promotion with distinct server-authenticated requester/approver succeeds -> 201
         promo = client.post(
             "/v1/releases/rel-001/promotions",
             headers=ah,
             json={
                 "target_environment": "staging",
                 "reason": "Validated quality gates passed for staging",
-                "requested_by": "operator_user",
-                "approved_by": "approver_user",
-                "policy_mode": "team",
-                "require_distinct_approver": True,
+                "approval_request_id": op_apr_id,
                 "confirm": True,
             },
         )
         assert promo.status_code == 201, promo.text
         promo_id = promo.json()["promotion_id"]
+        assert promo.json()["requested_by"] == "operator_user"
+        assert promo.json()["approved_by"] == "approver_user"
 
         # Export to ONNX
         exported = client.post(
@@ -262,19 +269,296 @@ def test_release_signing_promotion_export_package_and_revocation(tmp_path: Path)
         assert revoked.status_code == 200, revoked.text
         assert revoked.json()["status"] == "REVOKED"
 
+        prod_req = client.post(
+            "/v1/releases/rel-001/promotion-requests",
+            headers=oh,
+            json={"target_environment": "production", "reason": "Request production promotion"},
+        )
+        assert prod_req.status_code == 201
         blocked_promo = client.post(
             "/v1/releases/rel-001/promotions",
             headers=ah,
             json={
                 "target_environment": "production",
                 "reason": "Should fail after revocation",
-                "requested_by": "operator_user",
-                "approved_by": "approver_user",
-                "policy_mode": "team",
-                "require_distinct_approver": True,
+                "approval_request_id": prod_req.json()["request_id"],
                 "confirm": True,
             },
         )
         assert blocked_promo.status_code in (400, 403, 409)
     finally:
         client.__exit__(None, None, None)
+
+
+def test_p03_server_enforced_sod_blocks_spoofing_and_supports_solo_config(
+    tmp_path: Path,
+) -> None:
+    """Callers cannot spoof actors/policy; team mode enforces SoD; solo works via server cfg."""
+    from tests.control_plane.test_deployments_monitoring_api import _setup_stage78
+
+    client, tokens, _db_url, root, _runtime_ctl = _setup_stage78(tmp_path)
+    try:
+        vh = {"Authorization": f"Bearer {tokens['viewer']}"}
+        oh = {"Authorization": f"Bearer {tokens['operator']}"}
+        ah = {"Authorization": f"Bearer {tokens['approver']}"}
+
+        from modelship.contracts import ArtifactMetadata, DatasetMetadata
+        from modelship.hashing import hash_file
+
+        split_train = root / "data" / "pets" / "splits" / "train.json"
+        ds = DatasetMetadata(
+            name="generic-ds",
+            dataset_version="1.0.0",
+            format="image_manifest",
+            num_rows=4,
+            num_columns=4,
+            artifact=ArtifactMetadata(
+                relative_path="splits/train.json",
+                sha256=hash_file(split_train),
+                size_bytes=split_train.stat().st_size,
+                media_type="application/json",
+            ),
+        ).model_dump(mode="python")
+
+        assert (
+            client.post(
+                "/v1/candidates",
+                headers=oh,
+                json={"run_id": "run-tiny-001", "candidate_id": "cand-sod", "dataset_metadata": ds},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/v1/candidates/cand-sod/evaluate",
+                headers=oh,
+                json={
+                    "gate_config": {"min_accuracy": 0.0, "min_sample_count": 1},
+                    "device": "cpu",
+                    "async_mode": False,
+                },
+            ).status_code
+            == 202
+        )
+        assert (
+            client.post(
+                "/v1/releases",
+                headers=oh,
+                json={
+                    "candidate_id": "cand-sod",
+                    "release_id": "rel-sod",
+                    "release_version": "1.0.0",
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/v1/releases/rel-sod/sign",
+                headers=ah,
+                json={"key_id": "key-stage78"},
+            ).status_code
+            == 200
+        )
+        assert client.post("/v1/releases/rel-sod/verify", headers=oh).status_code == 200
+
+        # 1. Viewer cannot request or approve promotion / rollback
+        assert (
+            client.post(
+                "/v1/releases/rel-sod/promotion-requests",
+                headers=vh,
+                json={"target_environment": "staging", "reason": "Viewer forbidden"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/v1/releases/rel-sod/promotions",
+                headers=vh,
+                json={
+                    "target_environment": "staging",
+                    "reason": "Viewer forbidden",
+                    "confirm": True,
+                },
+            ).status_code
+            == 403
+        )
+
+        # 2. Operator cannot approve promotion directly
+        op_apr = client.post(
+            "/v1/releases/rel-sod/promotion-requests",
+            headers=oh,
+            json={"target_environment": "staging", "reason": "Operator request"},
+        ).json()["request_id"]
+        assert (
+            client.post(
+                "/v1/releases/rel-sod/promotions",
+                headers=oh,
+                json={
+                    "target_environment": "staging",
+                    "reason": "Operator cannot approve",
+                    "approval_request_id": op_apr,
+                    "confirm": True,
+                },
+            ).status_code
+            == 403
+        )
+
+        # 3. Callers cannot inject policy_mode, require_distinct_approver, requested_by, approved_by
+        for field_name, field_val in (
+            ("policy_mode", "solo"),
+            ("require_distinct_approver", False),
+            ("requested_by", "spoofed_op"),
+            ("approved_by", "spoofed_ap"),
+        ):
+            spoof_resp = client.post(
+                "/v1/releases/rel-sod/promotions",
+                headers=ah,
+                json={
+                    "target_environment": "staging",
+                    "reason": "Attempt policy downgrade or spoofing",
+                    "confirm": True,
+                    field_name: field_val,
+                },
+            )
+            assert spoof_resp.status_code == 422, f"{field_name}: {spoof_resp.text}"
+
+        # 4. Omitting approval_request_id fails in server team mode
+        no_req = client.post(
+            "/v1/releases/rel-sod/promotions",
+            headers=ah,
+            json={
+                "target_environment": "staging",
+                "reason": "Missing approval request",
+                "confirm": True,
+            },
+        )
+        assert no_req.status_code == 403
+
+        # 5. Distinct authenticated actors succeed and consume the approval request (no replay)
+        ok_promo = client.post(
+            "/v1/releases/rel-sod/promotions",
+            headers=ah,
+            json={
+                "target_environment": "staging",
+                "reason": "Valid distinct actors",
+                "approval_request_id": op_apr,
+                "confirm": True,
+            },
+        )
+        assert ok_promo.status_code == 201, ok_promo.text
+        replay = client.post(
+            "/v1/releases/rel-sod/promotions",
+            headers=ah,
+            json={
+                "target_environment": "staging",
+                "reason": "Replay consumed request",
+                "approval_request_id": op_apr,
+                "confirm": True,
+            },
+        )
+        assert replay.status_code == 409
+    finally:
+        client.__exit__(None, None, None)
+
+    # 6. Server-configured solo mode explicitly allows single approver without approval_request_id
+    solo_dir = tmp_path / "solo_cp"
+    from fastapi.testclient import TestClient as TC
+    from sqlalchemy.orm import sessionmaker
+    from tests.control_plane.test_experiments_candidates_api import _seed_run
+
+    from modelship.control_plane.app import create_control_plane_app
+    from modelship.control_plane.config import ControlPlaneSettings
+    from modelship.control_plane.repositories.auth_repo import AuthRepository
+    from modelship.control_plane.security.authentication import hash_password
+    from modelship.deploy.db import create_db_engine, run_migrations
+
+    solo_db = f"sqlite+pysqlite:///{(solo_dir / 'solo.db').as_posix()}"
+    solo_dir.mkdir(parents=True, exist_ok=True)
+    run_migrations(solo_db)
+    _seed_run(solo_dir / "artifacts", solo_dir / "data", run_id="run-solo-001")
+    eng = create_db_engine(solo_db)
+    sf = sessionmaker(bind=eng, expire_on_commit=False)
+    try:
+        AuthRepository(sf).create_user(
+            username="solo_approver",
+            password_hash=hash_password("SoloApprover#123"),
+            role="approver",
+        )
+    finally:
+        eng.dispose()
+
+    solo_app = create_control_plane_app(
+        ControlPlaneSettings(
+            environment="test",
+            database_url=solo_db,
+            work_dir=solo_dir / "work",
+            artifacts_dir=solo_dir / "artifacts",
+            data_dir=solo_dir / "data",
+            jwt_secret="solo-test-secret-key-at-least-32chars",
+            authorization_policy_mode="solo",
+            require_distinct_approver=False,
+        )
+    )
+    with TC(solo_app) as sc:
+        ah_solo = {
+            "Authorization": "Bearer "
+            + sc.post(
+                "/v1/auth/login",
+                json={"username": "solo_approver", "password": "SoloApprover#123"},
+            ).json()["access_token"]
+        }
+        split_solo = solo_dir / "data" / "pets" / "splits" / "train.json"
+        ds_solo = DatasetMetadata(
+            name="solo-ds",
+            dataset_version="1.0.0",
+            format="image_manifest",
+            num_rows=4,
+            num_columns=4,
+            artifact=ArtifactMetadata(
+                relative_path="splits/train.json",
+                sha256=hash_file(split_solo),
+                size_bytes=split_solo.stat().st_size,
+                media_type="application/json",
+            ),
+        ).model_dump(mode="python")
+        assert (
+            sc.post(
+                "/v1/candidates",
+                headers=ah_solo,
+                json={
+                    "run_id": "run-solo-001",
+                    "candidate_id": "cand-s",
+                    "dataset_metadata": ds_solo,
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            sc.post(
+                "/v1/candidates/cand-s/evaluate",
+                headers=ah_solo,
+                json={
+                    "gate_config": {"min_accuracy": 0.0, "min_sample_count": 1},
+                    "async_mode": False,
+                },
+            ).status_code
+            == 202
+        )
+        assert (
+            sc.post(
+                "/v1/releases",
+                headers=ah_solo,
+                json={"candidate_id": "cand-s", "release_id": "rel-s", "release_version": "1.0.0"},
+            ).status_code
+            == 201
+        )
+        assert sc.post("/v1/releases/rel-s/verify", headers=ah_solo).status_code == 200
+        solo_promo = sc.post(
+            "/v1/releases/rel-s/promotions",
+            headers=ah_solo,
+            json={"target_environment": "staging", "reason": "Solo server mode", "confirm": True},
+        )
+        assert solo_promo.status_code == 201, solo_promo.text
+        assert solo_promo.json()["requested_by"] == "solo_approver"
+        assert solo_promo.json()["approved_by"] == "solo_approver"

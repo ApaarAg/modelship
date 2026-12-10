@@ -24,10 +24,11 @@ from modelship.control_plane.services.artifact_store import (
 from modelship.control_plane.services.audit_service import AuditService
 from modelship.deploy.db import DeploymentORM, PredictionORM
 from modelship.deploy.manager import deploy_start, stop_local_deployment
-from modelship.deploy.models import DeploymentRecord
+from modelship.deploy.models import DeploymentRecord, PersistenceMode
 from modelship.deploy.package import verify_deployment_package
 from modelship.deploy.repository import DeploymentRepository
 from modelship.exceptions import ControlPlaneError, ReleaseError, ResourceNotFoundError
+from modelship.receipts.authorization import reconcile_environment_state
 from modelship.receipts.lifecycle import load_release
 from modelship.receipts.models import TrustPolicy
 from modelship.receipts.signing import load_trust_policy
@@ -46,9 +47,11 @@ class RuntimeController(Protocol):
         mode: str,
         host: str,
         port: int,
-        persistence_mode: str,
+        persistence_mode: PersistenceMode,
         keys_dir: Path,
         trust_policy: TrustPolicy,
+        trust_policy_path: Path | None = None,
+        require_signature: bool = False,
     ) -> DeploymentRecord: ...
 
     def stop(self, deployment_id: str) -> dict[str, Any]: ...
@@ -67,9 +70,11 @@ class LocalRuntimeController:
         mode: str,
         host: str,
         port: int,
-        persistence_mode: str,
+        persistence_mode: PersistenceMode,
         keys_dir: Path,
         trust_policy: TrustPolicy,
+        trust_policy_path: Path | None = None,
+        require_signature: bool = False,
     ) -> DeploymentRecord:
         return deploy_start(
             package_dir,
@@ -78,9 +83,11 @@ class LocalRuntimeController:
             database_url=database_url,
             host=host,
             port=port,
-            persistence_mode=persistence_mode,  # type: ignore[arg-type]
+            persistence_mode=persistence_mode,
             keys_dir=keys_dir,
+            trust_policy_path=trust_policy_path,
             trust_policy=trust_policy,
+            require_signature=require_signature,
             deployment_id=deployment_id,
         )
 
@@ -224,7 +231,18 @@ class DeploymentService:
             persistence_mode=payload.persistence_mode,
             keys_dir=self._keys_dir,
             trust_policy=policy,
+            trust_policy_path=self._trust_policy_path,
+            require_signature=policy.require_signature,
         )
+        with contextlib.suppress(Exception):
+            reconcile_environment_state(
+                environment=rec.environment,
+                release_id=rec.release_id,
+                promotion_id=rec.promotion_id,
+                deployment_id=rec.deployment_id,
+                output_dir=self._store.releases_root,
+            )
+            self._store.sync_releases()
         self._audit.record(
             actor_id=actor_id,
             actor_role=actor_role,
@@ -264,6 +282,7 @@ class DeploymentService:
             mode = res.get("mode")
 
         final_status = rec.status
+        env_name = rec.environment
         if rec.status == "ACTIVE":
             now = datetime.now(tz=UTC)
             with self._sf() as session, session.begin():
@@ -272,6 +291,18 @@ class DeploymentService:
                     row.status = "SUPERSEDED"
                     row.completed_at = row.completed_at or now
                     final_status = "SUPERSEDED"
+                    env_name = row.environment
+
+        if self._deploy_repo.get_active_deployment(env_name) is None:
+            with contextlib.suppress(Exception):
+                reconcile_environment_state(
+                    environment=env_name,
+                    release_id=None,
+                    promotion_id=None,
+                    deployment_id=safe_id,
+                    output_dir=self._store.releases_root,
+                )
+                self._store.sync_releases()
 
         self._audit.record(
             actor_id=actor_id,

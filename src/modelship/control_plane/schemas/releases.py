@@ -21,15 +21,35 @@ class SignReleaseRequest(BaseModel):
     signer_mode: Literal["local", "ci"] = "local"
 
 
+class CreatePromotionRequestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_environment: Literal["staging", "production"] = "staging"
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+class ApprovalRequestItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    action_type: str
+    target_release_id: str
+    target_environment: str
+    requested_by_user_id: str
+    requested_by_username: str
+    reason: str
+    status: str
+    consumed_resource_id: str | None = None
+    created_at: str
+    consumed_at: str | None = None
+
+
 class PromoteReleaseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_environment: Literal["staging", "production"] = "staging"
     reason: str = Field(..., min_length=3, max_length=500)
-    requested_by: str | None = Field(default=None, min_length=1, max_length=128)
-    approved_by: str | None = Field(default=None, min_length=1, max_length=128)
-    policy_mode: Literal["solo", "team"] = "solo"
-    require_distinct_approver: bool = False
+    approval_request_id: str | None = Field(default=None, min_length=1, max_length=128)
     confirm: bool = False
     activate: bool = False
 

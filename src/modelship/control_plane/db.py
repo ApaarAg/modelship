@@ -33,6 +33,7 @@ CONTROL_PLANE_TABLE_NAMES: frozenset[str] = frozenset(
         "cp_rollback_records",
         "cp_background_jobs",
         "cp_audit_logs",
+        "cp_approval_requests",
     }
 )
 
@@ -389,3 +390,36 @@ class ControlPlaneAuditLogORM(Base):
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), index=True, nullable=False
     )
+
+
+class ControlPlaneApprovalRequestORM(Base):
+    """Server-side approval request binding authenticated requester identity for SoD."""
+
+    __tablename__ = "cp_approval_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "action_type IN ('PROMOTION', 'ROLLBACK')",
+            name="ck_cp_approval_action_type",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'CONSUMED', 'REVOKED')",
+            name="ck_cp_approval_status",
+        ),
+        Index("ix_cp_approval_target_status", "target_release_id", "target_environment", "status"),
+    )
+
+    request_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    action_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    target_release_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("cp_releases.release_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    target_environment: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    requested_by_user_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    requested_by_username: Mapped[str] = mapped_column(String(128), nullable=False)
+    reason: Mapped[str] = mapped_column(Text(), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    consumed_resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

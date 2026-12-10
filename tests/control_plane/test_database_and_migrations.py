@@ -241,3 +241,88 @@ def test_control_plane_repositories_constraints_locks_and_pagination(tmp_path: P
         assert events[0]["outcome"] == "SUCCESS"
     finally:
         eng.dispose()
+
+
+def test_p03_partial_unique_index_enforces_single_active_deployment_per_env(
+    tmp_path: Path,
+) -> None:
+    """Partial unique index uq_deployments_env_active allows at most one ACTIVE row per env."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy.exc import IntegrityError
+
+    from modelship.deploy.db import DeploymentORM
+    from modelship.deploy.repository import DeploymentRepository
+
+    db_url = f"sqlite+pysqlite:///{(tmp_path / 'cp_active_uniq.db').as_posix()}"
+    run_migrations(db_url)
+    eng = create_db_engine(db_url)
+    sf = sessionmaker(bind=eng, expire_on_commit=False)
+    repo = DeploymentRepository(sf)
+    now = datetime.now(tz=UTC)
+    try:
+        # Direct conflicting ACTIVE inserts fail via DB partial unique index
+        with sf() as session, session.begin():
+            session.add(
+                DeploymentORM(
+                    deployment_id="dep-u1",
+                    release_id="rel-1",
+                    export_id="exp-1",
+                    promotion_id="promo-1",
+                    environment="staging",
+                    package_digest_sha256="a" * 64,
+                    runtime_backend="onnxruntime-cpu",
+                    runtime_version="1.0",
+                    status="ACTIVE",
+                    started_at=now,
+                    deployment_metadata={},
+                )
+            )
+        with pytest.raises(IntegrityError), sf() as session, session.begin():
+            session.add(
+                DeploymentORM(
+                    deployment_id="dep-u2",
+                    release_id="rel-2",
+                    export_id="exp-2",
+                    promotion_id="promo-2",
+                    environment="staging",
+                    package_digest_sha256="b" * 64,
+                    runtime_backend="onnxruntime-cpu",
+                    runtime_version="1.0",
+                    status="ACTIVE",
+                    started_at=now,
+                    deployment_metadata={},
+                )
+            )
+
+        # Concurrent mark_active leaves strictly 1 ACTIVE deployment in environment
+        for i in range(4):
+            repo.create_deployment(
+                deployment_id=f"dep-conc-{i}",
+                release_id=f"rel-c{i}",
+                export_id=f"exp-c{i}",
+                promotion_id=f"promo-c{i}",
+                environment="production",
+                package_digest_sha256="c" * 64,
+                runtime_backend="onnxruntime-cpu",
+                runtime_version="1.0",
+                status="DEPLOYING",
+            )
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(repo.mark_active, f"dep-conc-{i}") for i in range(4)]
+            outcomes: list[object] = []
+            contention_errors: list[Exception] = []
+            for fut in futs:
+                try:
+                    outcomes.append(fut.result())
+                except (ConflictError, PersistenceError) as exc:
+                    contention_errors.append(exc)
+            assert len(outcomes) + len(contention_errors) == 4
+            assert len(outcomes) >= 1
+
+        prod_deps = repo.list_deployments(environment="production")
+        active_prod = [d for d in prod_deps if d.status == "ACTIVE"]
+        assert len(active_prod) == 1
+    finally:
+        eng.dispose()

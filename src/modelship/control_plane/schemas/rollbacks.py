@@ -4,6 +4,16 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from modelship.deploy.models import PersistenceMode
+
+
+class CreateRollbackRequestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_release_id: str = Field(..., min_length=1, max_length=128)
+    target_environment: Literal["staging", "production"] = "staging"
+    reason: str = Field(..., min_length=3, max_length=500)
+
 
 class AuthorizeRollbackRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -11,10 +21,7 @@ class AuthorizeRollbackRequest(BaseModel):
     target_release_id: str = Field(..., min_length=1, max_length=128)
     target_environment: Literal["staging", "production"] = "staging"
     reason: str = Field(..., min_length=3, max_length=500)
-    requested_by: str | None = Field(default=None, min_length=1, max_length=128)
-    approved_by: str | None = Field(default=None, min_length=1, max_length=128)
-    policy_mode: Literal["solo", "team"] = "solo"
-    require_distinct_approver: bool = False
+    approval_request_id: str | None = Field(default=None, min_length=1, max_length=128)
     confirm: bool = False
 
 
@@ -26,12 +33,7 @@ class ExecuteRollbackRequest(BaseModel):
     mode: Literal["local-uvicorn", "docker-compose"] = "local-uvicorn"
     host: str = Field(default="127.0.0.1", min_length=1, max_length=128)
     port: int = Field(default=8000, ge=1, le=65535)
-    persistence_mode: Literal[
-        "serve_unrecorded",
-        "serve_persist_best_effort",
-        "serve_persist_strict",
-        "serve_with_outcomes",
-    ] = "serve_with_outcomes"
+    persistence_mode: PersistenceMode = "serve_unrecorded"
 
 
 class RollbackItem(BaseModel):

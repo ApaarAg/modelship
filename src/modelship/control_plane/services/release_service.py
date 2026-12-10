@@ -8,10 +8,12 @@ from modelship.control_plane.pagination import (
     PaginationParams,
     build_paginated_response,
 )
+from modelship.control_plane.repositories.approval_repo import ApprovalRequestRepository
 from modelship.control_plane.repositories.metadata_repo import ControlPlaneMetadataRepository
 from modelship.control_plane.schemas.releases import (
     CreateExportRequest,
     CreatePackageRequest,
+    CreatePromotionRequestBody,
     CreateReleaseRequest,
     PromoteReleaseRequest,
     RevokeReleaseRequest,
@@ -24,7 +26,8 @@ from modelship.control_plane.services.artifact_store import (
 from modelship.control_plane.services.audit_service import AuditService
 from modelship.deploy.exporter import ONNXExporter
 from modelship.deploy.package import create_deployment_package, verify_deployment_package
-from modelship.exceptions import ConflictError, ResourceNotFoundError
+from modelship.deploy.repository import DeploymentRepository
+from modelship.exceptions import AuthorizationError, ConflictError, ResourceNotFoundError
 from modelship.receipts.authorization import authorize_promotion
 from modelship.receipts.lifecycle import (
     create_release,
@@ -49,12 +52,33 @@ class ReleaseService:
         audit_service: AuditService,
         keys_dir: Path,
         trust_policy_path: Path,
+        deployment_repo: DeploymentRepository | None = None,
+        approval_repo: ApprovalRequestRepository | None = None,
+        authorization_policy: AuthorizationPolicy | None = None,
     ) -> None:
         self._repo = metadata_repo
         self._store = artifact_store
         self._audit = audit_service
         self._keys_dir = Path(keys_dir)
         self._trust_policy_path = Path(trust_policy_path)
+        self._deploy_repo = deployment_repo
+        self._approval_repo = approval_repo
+        self._auth_policy = authorization_policy or AuthorizationPolicy(
+            mode="team",
+            require_distinct_approver=True,
+        )
+
+    def _authoritative_active_override(
+        self, environment: str
+    ) -> tuple[str | None, str | None] | None:
+        if self._deploy_repo is None:
+            return None
+        active_dep = self._deploy_repo.get_active_deployment(environment)
+        if active_dep is not None:
+            return active_dep.release_id, active_dep.promotion_id
+        if self._deploy_repo.list_deployments(environment=environment):
+            return None, None
+        return None
 
     def _active_trust_policy(self) -> TrustPolicy:
         return load_trust_policy(trust_policy_path=self._trust_policy_path)
@@ -238,6 +262,46 @@ class ReleaseService:
             "verification": self._store.scrub_paths(result.model_dump(mode="json")),
         }
 
+    def request_promotion(
+        self,
+        release_id: str,
+        payload: CreatePromotionRequestBody,
+        *,
+        actor_id: str,
+        actor_username: str,
+        actor_role: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        if self._approval_repo is None:
+            raise AuthorizationError("Approval request repository is unavailable.")
+        rel_dir = self._store.resolve_release_dir(release_id)
+        if self._repo.get_release(rel_dir.name) is None:
+            self._store.index_release_dir(rel_dir)
+        row = self._approval_repo.create_request(
+            action_type="PROMOTION",
+            target_release_id=rel_dir.name,
+            target_environment=payload.target_environment,
+            requested_by_user_id=actor_id,
+            requested_by_username=actor_username,
+            reason=payload.reason,
+        )
+        self._audit.record(
+            actor_id=actor_id,
+            actor_role=actor_role,
+            action="release.promotion_request",
+            resource_type="approval_request",
+            resource_id=str(row["request_id"]),
+            outcome="SUCCESS",
+            request_id=request_id,
+            reason=payload.reason,
+            details={
+                "release_id": rel_dir.name,
+                "environment": payload.target_environment,
+                "requested_by": actor_username,
+            },
+        )
+        return row
+
     def promote_release(
         self,
         release_id: str,
@@ -249,14 +313,37 @@ class ReleaseService:
         request_id: str,
     ) -> dict[str, Any]:
         rel_dir = self._store.resolve_release_dir(release_id)
-        policy = AuthorizationPolicy(
-            mode=payload.policy_mode,
-            require_distinct_approver=payload.require_distinct_approver,
-        )
-        requested_by = payload.requested_by or actor_username
-        approved_by = payload.approved_by or (
-            actor_username if payload.policy_mode == "solo" else None
-        )
+        policy = self._auth_policy
+        enforce_distinct = policy.mode == "team" and policy.require_distinct_approver
+
+        approval_req: dict[str, Any] | None = None
+        if payload.approval_request_id is not None:
+            if self._approval_repo is None:
+                raise AuthorizationError("Approval request repository is unavailable.")
+            safe_apr_id = validate_safe_id(payload.approval_request_id, label="approval_request_id")
+            approval_req = self._approval_repo.validate_request_for_approval(
+                safe_apr_id,
+                action_type="PROMOTION",
+                target_release_id=rel_dir.name,
+                target_environment=payload.target_environment,
+                approver_user_id=actor_id,
+                approver_username=actor_username,
+                require_distinct_actor=enforce_distinct,
+            )
+            requested_by = str(approval_req["requested_by_username"])
+        elif enforce_distinct:
+            raise AuthorizationError(
+                "Team separation-of-duties requires an approval_request_id created by a distinct "
+                "authenticated requester.",
+                details={
+                    "release_id": rel_dir.name,
+                    "environment": payload.target_environment,
+                },
+            )
+        else:
+            requested_by = actor_username
+
+        approved_by = actor_username
         auth_obj = authorize_promotion(
             rel_dir.name,
             target_environment=payload.target_environment,
@@ -270,7 +357,13 @@ class ReleaseService:
             output_dir=self._store.releases_root,
             keys_dir=self._keys_dir,
             trust_policy=self._active_trust_policy(),
+            active_release_override=self._authoritative_active_override(payload.target_environment),
         )
+        if approval_req is not None and self._approval_repo is not None:
+            self._approval_repo.mark_consumed(
+                str(approval_req["request_id"]),
+                consumed_resource_id=auth_obj.promotion_id,
+            )
         promo_file = self._store.releases_root / "promotions" / f"{auth_obj.promotion_id}.json"
         self._store.index_release_dir(rel_dir)
         promo_row = self._store.index_promotion_file(promo_file)
@@ -290,6 +383,13 @@ class ReleaseService:
                 "release_id": rel_dir.name,
                 "environment": payload.target_environment,
                 "activate": payload.activate,
+                "policy_mode": policy.mode,
+                "require_distinct_approver": policy.require_distinct_approver,
+                "requested_by": requested_by,
+                "approved_by": approved_by,
+                "approval_request_id": (
+                    str(approval_req["request_id"]) if approval_req is not None else None
+                ),
             },
         )
         return promo_row

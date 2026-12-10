@@ -55,6 +55,10 @@ class ControlPlaneSettings(BaseSettings):
     # Background job workers (Stage 5+ long-running evaluations/exports)
     job_max_workers: int = Field(default=2, ge=1, le=16)
 
+    # Server-controlled authorization & separation-of-duties (SoD) policy
+    authorization_policy_mode: Literal["solo", "team"] = "team"
+    require_distinct_approver: bool = True
+
     @field_validator(
         "work_dir",
         "data_dir",
@@ -111,6 +115,8 @@ class ControlPlaneSettings(BaseSettings):
             resolved_secret = self.resolve_jwt_secret(allow_dev_ephemeral=False)
             if len(resolved_secret) < 32:
                 raise ValueError("JWT secret must be at least 32 characters in staging/production.")
+        if self.authorization_policy_mode == "team" and self.require_distinct_approver is False:
+            object.__setattr__(self, "require_distinct_approver", False)
         return self
 
     def resolve_jwt_secret(self, *, allow_dev_ephemeral: bool = False) -> str:

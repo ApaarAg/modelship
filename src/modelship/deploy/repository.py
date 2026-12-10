@@ -4,12 +4,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import inspect, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from modelship.deploy.db import DeploymentORM, PredictionORM, create_db_engine
 from modelship.deploy.models import DeploymentManifest, DeploymentRecord, PredictionRecord
-from modelship.exceptions import PersistenceError
+from modelship.exceptions import ConflictError, PersistenceError
 from modelship.monitor.db import PredictionOutcomeORM
 
 
@@ -142,19 +142,23 @@ class DeploymentRepository:
                 if row is None:
                     raise PersistenceError(f"Deployment not found: {deployment_id}")
 
-                prev_rows = session.scalars(
-                    select(DeploymentORM).where(
-                        DeploymentORM.environment == row.environment,
-                        DeploymentORM.status == "ACTIVE",
-                        DeploymentORM.deployment_id != deployment_id,
-                    )
-                ).all()
+                stmt = select(DeploymentORM).where(
+                    DeploymentORM.environment == row.environment,
+                    DeploymentORM.status == "ACTIVE",
+                    DeploymentORM.deployment_id != deployment_id,
+                )
+                bind = session.get_bind()
+                if bind is not None and bind.dialect.name != "sqlite":
+                    stmt = stmt.with_for_update()
+                prev_rows = session.scalars(stmt).all()
                 prev_id: str | None = None
                 for prev in prev_rows:
                     prev.status = "SUPERSEDED"
                     if prev.completed_at is None:
                         prev.completed_at = now
                     prev_id = prev.deployment_id
+                # Flush SUPERSEDED before setting ACTIVE so partial unique index never trips.
+                session.flush()
 
                 row.previous_deployment_id = prev_id or row.previous_deployment_id
                 row.status = "ACTIVE"
@@ -164,6 +168,11 @@ class DeploymentRepository:
                 return _row_to_deployment(row)
         except PersistenceError:
             raise
+        except IntegrityError as exc:
+            raise ConflictError(
+                f"Concurrent activation conflict for deployment '{deployment_id}'.",
+                details={"deployment_id": deployment_id},
+            ) from exc
         except SQLAlchemyError as exc:
             raise PersistenceError(
                 f"Failed activating deployment '{deployment_id}': {type(exc).__name__}"
