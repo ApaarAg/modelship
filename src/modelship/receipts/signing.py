@@ -168,6 +168,86 @@ def list_keys(*, keys_dir: Path | str | None = None) -> list[KeyMetadata]:
     return keys
 
 
+def _parse_utc_iso(raw: str) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def evaluate_key_trust_and_lifecycle(
+    *,
+    envelope: SignatureEnvelope,
+    policy: TrustPolicy,
+    resolved_pub_pem: str,
+    keys_dir: Path | str | None = None,
+) -> tuple[bool, str | None, str]:
+    """Validate key trust, revocation, and retirement lifecycle timestamps uniformly."""
+    trusted_entry = policy.trusted_keys.get(envelope.key_id)
+    local_meta: KeyMetadata | None = None
+    meta_path = default_keys_dir(keys_dir) / f"{envelope.key_id}.meta.json"
+    if meta_path.is_file():
+        local_meta = KeyMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
+
+    # Revocation from either TrustPolicy or local key metadata always fails closed.
+    if (trusted_entry is not None and trusted_entry.status == "revoked") or (
+        local_meta is not None and local_meta.status == "revoked"
+    ):
+        return False, "revoked", f"Signing key '{envelope.key_id}' has status 'revoked'."
+
+    is_retired = (trusted_entry is not None and trusted_entry.status == "retired") or (
+        local_meta is not None and local_meta.status == "retired"
+    )
+    if is_retired:
+        is_tombstone = (
+            trusted_entry is not None and trusted_entry.note == "untrusted-tombstone"
+        ) or (local_meta is not None and local_meta.note == "untrusted-tombstone")
+        if is_tombstone:
+            return (
+                False,
+                "retired",
+                f"Signing key '{envelope.key_id}' is an untrusted retired key.",
+            )
+        retired_at_str = (trusted_entry.retired_at if trusted_entry is not None else None) or (
+            local_meta.retired_at if local_meta is not None else None
+        )
+        if retired_at_str is not None:
+            sig_dt = _parse_utc_iso(envelope.signed_at)
+            ret_dt = _parse_utc_iso(retired_at_str)
+            if sig_dt is None or ret_dt is None or sig_dt > ret_dt:
+                return (
+                    False,
+                    "retired",
+                    f"Signature for key '{envelope.key_id}' post-dates key retirement.",
+                )
+        key_matches = (
+            trusted_entry is not None
+            and trusted_entry.public_key_pem.strip() == resolved_pub_pem.strip()
+        )
+        note = (
+            "historical signature verified via retired key"
+            if key_matches
+            else "retired key is not in TrustPolicy"
+        )
+        return key_matches, "retired", note
+
+    key_matches = (
+        trusted_entry is not None
+        and trusted_entry.status == "active"
+        and trusted_entry.public_key_pem.strip() == resolved_pub_pem.strip()
+    )
+    eff_status = (
+        trusted_entry.status
+        if trusted_entry is not None
+        else (local_meta.status if local_meta is not None else None)
+    )
+    note = "trusted" if key_matches else "UNTRUSTED (not active in TrustPolicy)"
+    return key_matches, eff_status, note
+
+
 def trust_public_key(
     key_meta: KeyMetadata,
     *,
@@ -176,9 +256,18 @@ def trust_public_key(
     """Add or activate a public key in ``TrustPolicy``."""
     lock_path = default_trust_policy_path(trust_policy_path).parent / ".trust.lock"
     with exclusive_file_lock(lock_path):
+        now = datetime.now(tz=UTC).isoformat()
         policy = load_trust_policy(trust_policy_path=trust_policy_path)
         updated_keys = dict(policy.trusted_keys)
-        updated_keys[key_meta.key_id] = key_meta.model_copy(update={"status": "active"})
+        existing = updated_keys.get(key_meta.key_id)
+        if existing is not None and existing.status == "revoked":
+            raise SignatureError(
+                f"Cannot re-trust revoked key '{key_meta.key_id}'.",
+                details={"key_id": key_meta.key_id},
+            )
+        updated_keys[key_meta.key_id] = key_meta.model_copy(
+            update={"status": "active", "trusted_at": key_meta.trusted_at or now}
+        )
         new_policy = policy.model_copy(update={"trusted_keys": updated_keys})
         save_trust_policy(new_policy, trust_policy_path=trust_policy_path)
         return new_policy
@@ -199,26 +288,55 @@ def set_key_status(
     lock_path = default_trust_policy_path(trust_policy_path).parent / ".trust.lock"
     meta_path = default_keys_dir(keys_dir) / f"{safe_key_id}.meta.json"
     with exclusive_file_lock(lock_path):
+        now = datetime.now(tz=UTC).isoformat()
+        policy = load_trust_policy(trust_policy_path=trust_policy_path)
+        updated_keys = dict(policy.trusted_keys)
+
         local_meta: KeyMetadata | None = None
         if meta_path.is_file():
             local_meta = KeyMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
-            updated_meta = local_meta.model_copy(update={"status": status})
+
+        existing_policy_entry = updated_keys.get(safe_key_id)
+        current_status = (
+            existing_policy_entry.status
+            if existing_policy_entry is not None
+            else (local_meta.status if local_meta is not None else None)
+        )
+        if current_status == "revoked" and status != "revoked":
+            raise SignatureError(
+                f"Cannot transition revoked key '{safe_key_id}' back to '{status}'.",
+                details={"key_id": safe_key_id, "status": status},
+            )
+
+        updates: dict[str, Any] = {"status": status}
+        if status == "retired":
+            prev_ret = (existing_policy_entry.retired_at if existing_policy_entry else None) or (
+                local_meta.retired_at if local_meta else None
+            )
+            updates["retired_at"] = prev_ret or now
+        elif status == "revoked":
+            prev_rev = (existing_policy_entry.revoked_at if existing_policy_entry else None) or (
+                local_meta.revoked_at if local_meta else None
+            )
+            updates["revoked_at"] = prev_rev or now
+
+        if local_meta is not None:
+            meta_updates = dict(updates)
+            if safe_key_id not in updated_keys and status == "retired":
+                meta_updates["note"] = local_meta.note or "untrusted-tombstone"
+            updated_meta = local_meta.model_copy(update=meta_updates)
             atomic_write_text(
                 meta_path,
                 json.dumps(updated_meta.model_dump(mode="python"), indent=2, sort_keys=True),
             )
             local_meta = updated_meta
 
-        policy = load_trust_policy(trust_policy_path=trust_policy_path)
-        updated_keys = dict(policy.trusted_keys)
         if safe_key_id in updated_keys:
-            updated_keys[safe_key_id] = updated_keys[safe_key_id].model_copy(
-                update={"status": status}
-            )
+            updated_keys[safe_key_id] = updated_keys[safe_key_id].model_copy(update=updates)
             policy = policy.model_copy(update={"trusted_keys": updated_keys})
             save_trust_policy(policy, trust_policy_path=trust_policy_path)
         elif local_meta is not None and status in ("revoked", "retired"):
-            # Record tombstone in TrustPolicy so revoked/retired untrusted keys are also blocked.
+            # Record tombstone in TrustPolicy so revoked/untrusted-retired keys cannot be misused.
             updated_keys[safe_key_id] = local_meta
             policy = policy.model_copy(update={"trusted_keys": updated_keys})
             save_trust_policy(policy, trust_policy_path=trust_policy_path)
@@ -415,12 +533,12 @@ def verify_receipt_signature(
             details={"release_id": safe_rel_id, "key_id": envelope.key_id},
         ) from exc
 
-    is_trusted = (
-        trusted_entry is not None
-        and trusted_entry.status == "active"
-        and trusted_entry.public_key_pem.strip() == resolved_pub_pem.strip()
+    is_trusted, eff_status, trust_note = evaluate_key_trust_and_lifecycle(
+        envelope=envelope,
+        policy=policy,
+        resolved_pub_pem=resolved_pub_pem,
+        keys_dir=keys_dir,
     )
-    trust_note = "trusted" if is_trusted else "UNTRUSTED (not active in TrustPolicy)"
     return True, is_trusted, f"Valid Ed25519 signature by key '{envelope.key_id}' ({trust_note})."
 
 
@@ -482,40 +600,44 @@ def check_receipt_signature_for_verification(
             False,
         )
 
+    envelope = SignatureEnvelope.model_validate_json(sig_path.read_text(encoding="utf-8"))
+    trusted_entry = policy.trusted_keys.get(envelope.key_id)
+    resolved_pub_pem = trusted_entry.public_key_pem if trusted_entry is not None else ""
+    if not resolved_pub_pem:
+        pub_path = default_keys_dir(keys_dir) / f"{envelope.key_id}.public.pem"
+        if pub_path.is_file():
+            resolved_pub_pem = pub_path.read_text(encoding="utf-8")
+
+    _, effective_status, detail_note = evaluate_key_trust_and_lifecycle(
+        envelope=envelope,
+        policy=policy,
+        resolved_pub_pem=resolved_pub_pem,
+        keys_dir=keys_dir,
+    )
+    if effective_status == "revoked" or (effective_status == "retired" and not sig_trusted):
+        return (
+            VerificationDetail(
+                check_id="receipt_signature",
+                status="INVALID",
+                expected="valid non-revoked signing key",
+                actual=f"{effective_status} ({envelope.key_id})",
+                message=detail_note,
+            ),
+            sig_valid,
+            False,
+        )
+
     if policy.require_signature and not sig_trusted:
         return (
             VerificationDetail(
                 check_id="receipt_signature",
                 status="INVALID",
-                expected="signature from active trusted key",
+                expected="signature from active or historically valid retired trusted key",
                 actual="valid signature from untrusted key",
                 message=f"Signature valid, but rejected by TrustPolicy: {msg}",
             ),
             sig_valid,
             sig_trusted,
-        )
-
-    # Reject explicitly revoked/retired keys even if require_signature=False
-    envelope = SignatureEnvelope.model_validate_json(sig_path.read_text(encoding="utf-8"))
-    trusted_entry = policy.trusted_keys.get(envelope.key_id)
-    effective_status = trusted_entry.status if trusted_entry is not None else None
-    if effective_status is None:
-        local_meta_path = default_keys_dir(keys_dir) / f"{envelope.key_id}.meta.json"
-        if local_meta_path.is_file():
-            effective_status = KeyMetadata.model_validate_json(
-                local_meta_path.read_text(encoding="utf-8")
-            ).status
-    if effective_status in ("revoked", "retired"):
-        return (
-            VerificationDetail(
-                check_id="receipt_signature",
-                status="INVALID",
-                expected="active signing key",
-                actual=f"{effective_status} ({envelope.key_id})",
-                message=f"Signing key '{envelope.key_id}' has status '{effective_status}'.",
-            ),
-            sig_valid,
-            False,
         )
 
     return (

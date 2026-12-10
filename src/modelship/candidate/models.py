@@ -1,5 +1,7 @@
 """Pydantic 2 schemas for candidate packages, verification reports, and quality gates."""
 
+import json
+from hashlib import sha256
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -113,3 +115,42 @@ class QualityDecision(BaseModel):
     software_version: str = Field(min_length=1)
     summary: str = Field(min_length=1)
     reasons: list[str] = Field(default_factory=list)
+
+
+class GateIntegrityRecord(BaseModel):
+    """Canonical SHA-256 integrity binding for candidate gate outputs and manifest."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["1.0.0"] = "1.0.0"
+    candidate_id: str = Field(min_length=1)
+    candidate_manifest_sha256: str = Field(min_length=64, max_length=64)
+    checkpoint_sha256: str = Field(min_length=64, max_length=64)
+    gate_manifest_sha256: str | None = None
+    gate_report_sha256: str = Field(min_length=64, max_length=64)
+    quality_decision_sha256: str = Field(min_length=64, max_length=64)
+    integrity_sha256: str = Field(min_length=64, max_length=64)
+
+    @classmethod
+    def compute_digest(
+        cls,
+        *,
+        schema_version: str = "1.0.0",
+        candidate_id: str,
+        candidate_manifest_sha256: str,
+        checkpoint_sha256: str,
+        gate_manifest_sha256: str | None,
+        gate_report_sha256: str,
+        quality_decision_sha256: str,
+    ) -> str:
+        payload = {
+            "schema_version": schema_version,
+            "candidate_id": candidate_id,
+            "candidate_manifest_sha256": candidate_manifest_sha256,
+            "checkpoint_sha256": checkpoint_sha256,
+            "gate_manifest_sha256": gate_manifest_sha256,
+            "gate_report_sha256": gate_report_sha256,
+            "quality_decision_sha256": quality_decision_sha256,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return sha256(canonical.encode("utf-8")).hexdigest()

@@ -14,6 +14,7 @@ from modelship.candidate.manifest import load_manifest
 from modelship.candidate.models import (
     CandidateRecord,
     GateDecisionStatus,
+    GateIntegrityRecord,
     GateReport,
     QualityDecision,
     VerificationReport,
@@ -108,12 +109,37 @@ def _write_gate_outputs(
     gate_report: GateReport,
     decision: QualityDecision,
 ) -> None:
-    (candidate_dir / "gate_report.json").write_text(
+    gate_path = candidate_dir / "gate_report.json"
+    dec_path = candidate_dir / "quality_decision.json"
+    gate_path.write_text(
         json.dumps(gate_report.model_dump(mode="python"), indent=2, sort_keys=True),
         encoding="utf-8",
     )
-    (candidate_dir / "quality_decision.json").write_text(
+    dec_path.write_text(
         json.dumps(decision.model_dump(mode="python"), indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    gate_sha = hash_file(gate_path)
+    dec_sha = hash_file(dec_path)
+    integrity_digest = GateIntegrityRecord.compute_digest(
+        candidate_id=gate_report.candidate_id,
+        candidate_manifest_sha256=gate_report.candidate_manifest_sha256,
+        checkpoint_sha256=gate_report.checkpoint_sha256,
+        gate_manifest_sha256=gate_report.gate_manifest_sha256,
+        gate_report_sha256=gate_sha,
+        quality_decision_sha256=dec_sha,
+    )
+    integrity = GateIntegrityRecord(
+        candidate_id=gate_report.candidate_id,
+        candidate_manifest_sha256=gate_report.candidate_manifest_sha256,
+        checkpoint_sha256=gate_report.checkpoint_sha256,
+        gate_manifest_sha256=gate_report.gate_manifest_sha256,
+        gate_report_sha256=gate_sha,
+        quality_decision_sha256=dec_sha,
+        integrity_sha256=integrity_digest,
+    )
+    (candidate_dir / "gate_integrity.json").write_text(
+        json.dumps(integrity.model_dump(mode="python"), indent=2, sort_keys=True),
         encoding="utf-8",
     )
 

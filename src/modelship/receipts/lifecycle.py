@@ -102,14 +102,6 @@ def create_release(
     Never duplicates large checkpoint files and never activates automatically.
     """
     cand_root = Path(candidate_dir).resolve()
-    verification = verify_candidate(cand_root, write_report=False)
-    if not verification.passed:
-        failed = [c.message for c in verification.checks if c.status == "FAIL"]
-        raise ReleaseError(
-            f"Candidate verification failed; cannot create release: {'; '.join(failed[:3])}",
-            details={"candidate_dir": str(cand_root), "failed_checks": failed},
-        )
-
     manifest_path = cand_root / "manifest.json"
     gate_report_path = cand_root / "gate_report.json"
     decision_path = cand_root / "quality_decision.json"
@@ -123,6 +115,14 @@ def create_release(
                 "run 'mship candidate evaluate' before releasing.",
                 details={"missing_file": str(required)},
             )
+
+    verification = verify_candidate(cand_root, write_report=False)
+    if not verification.passed:
+        failed = [c.message for c in verification.checks if c.status == "FAIL"]
+        raise ReleaseError(
+            f"Candidate verification failed; cannot create release: {'; '.join(failed[:3])}",
+            details={"candidate_dir": str(cand_root), "failed_checks": failed},
+        )
 
     try:
         manifest = load_manifest(manifest_path)

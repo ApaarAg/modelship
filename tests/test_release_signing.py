@@ -167,3 +167,85 @@ def test_tampered_payload_wrong_key_missing_key_and_revoked_key(tmp_path: Path) 
         ).status
         == "INVALID"
     )
+
+
+def test_p04c_retired_key_historical_verification_blocks_new_signing_and_revocation_wins(
+    tmp_path: Path,
+) -> None:
+    """Trusted retired keys verify pre-retirement signatures, block signing, & reject revoke."""
+    cand1 = _make_evaluated_candidate(tmp_path, candidate_id="cand-hist-1")
+    cand2 = _make_evaluated_candidate(tmp_path, candidate_id="cand-hist-2")
+    releases_dir = tmp_path / "releases"
+    keys_dir = tmp_path / "keys"
+    trust_path = tmp_path / "trust" / "trust_policy.json"
+
+    k1 = generate_signing_keypair(
+        "hist-k1", keys_dir=keys_dir, trust_policy_path=trust_path, trust_key=True
+    )
+    rel_hist = create_release(
+        cand1, release_version="1.0.0", release_id="rel-hist-1", output_dir=releases_dir
+    )
+    sign_receipt(rel_hist.release_id, key_id=k1.key_id, keys_dir=keys_dir, output_dir=releases_dir)
+
+    retired_policy = set_key_status(
+        k1.key_id,
+        "retired",
+        keys_dir=keys_dir,
+        trust_policy_path=trust_path,
+    ).model_copy(update={"require_signature": True})
+
+    # 1. Retired key CANNOT sign new releases
+    rel_new = create_release(
+        cand2, release_version="1.0.1", release_id="rel-hist-2", output_dir=releases_dir
+    )
+    with pytest.raises(SignatureError, match="Cannot sign with retired"):
+        sign_receipt(
+            rel_new.release_id, key_id=k1.key_id, keys_dir=keys_dir, output_dir=releases_dir
+        )
+
+    # 2. Retired key STILL verifies historically signed release (prior to retirement)
+    res_hist = verify_release_receipt(
+        rel_hist.release_id,
+        output_dir=releases_dir,
+        keys_dir=keys_dir,
+        trust_policy=retired_policy,
+    )
+    assert res_hist.status == "VALID"
+    assert res_hist.signature_valid is True
+    assert res_hist.signature_trusted is True
+
+    # 3. Signature timestamped AFTER retirement fails cleanly
+    sig_file = releases_dir / rel_hist.release_id / "signature.json"
+    orig_sig = sig_file.read_text(encoding="utf-8")
+    post_ret = json.loads(orig_sig)
+    post_ret["signed_at"] = "2099-01-01T00:00:00+00:00"
+    sig_file.write_text(json.dumps(post_ret), encoding="utf-8")
+    assert (
+        verify_release_receipt(
+            rel_hist.release_id,
+            output_dir=releases_dir,
+            keys_dir=keys_dir,
+            trust_policy=retired_policy,
+        ).status
+        == "INVALID"
+    )
+    sig_file.write_text(orig_sig, encoding="utf-8")
+
+    # 4. Revoking the retired key makes historical verification fail and cannot be un-revoked
+    revoked_policy = set_key_status(
+        k1.key_id,
+        "revoked",
+        keys_dir=keys_dir,
+        trust_policy_path=trust_path,
+    ).model_copy(update={"require_signature": True})
+    assert (
+        verify_release_receipt(
+            rel_hist.release_id,
+            output_dir=releases_dir,
+            keys_dir=keys_dir,
+            trust_policy=revoked_policy,
+        ).status
+        == "INVALID"
+    )
+    with pytest.raises(SignatureError, match="Cannot transition revoked"):
+        set_key_status(k1.key_id, "retired", keys_dir=keys_dir, trust_policy_path=trust_path)
