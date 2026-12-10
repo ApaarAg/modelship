@@ -41,6 +41,13 @@ Run migrations:
 DATABASE_URL="$MODELSHIP_CP_DATABASE_URL" alembic upgrade head
 ```
 
+## PostgreSQL 16 Integration Tests
+
+Tests marked `@pytest.mark.postgres` in `tests/control_plane/test_postgres_integration.py` require a real PostgreSQL 16 instance (verifying `0001`–`0004` migrations, `uq_deployments_env_active`, `uq_cp_rollback_env_in_progress`, `WITH FOR UPDATE` locking, concurrent activation/claim races, and FK enforcement that SQLite cannot exercise).
+
+- **Local execution**: Set `MODELSHIP_TEST_POSTGRES_URL` to a dedicated test database (never development or production) and run `pytest -m postgres -v`. Before connecting or resetting the `public` schema, the fixture validates that the URL is PostgreSQL, uses a dedicated test database name (`modelship_ci`, `*_test`, `*-test`, `*_ci`, `*-ci`, `test_*`, or `ci_*`), and does not match the normalized host/port/database of `MODELSHIP_CP_DATABASE_URL`, `MODELSHIP_SERVE_DATABASE_URL`, or `DATABASE_URL`.
+- **Strict mode / CI**: Set `MODELSHIP_REQUIRE_POSTGRES=1` so missing, invalid, unreachable, or skipped `@pytest.mark.postgres` tests fail the pytest session instead of skipping. GitHub Actions runs `pytest -m postgres -v` against a `postgres:16-alpine` service container before `pytest -q -m "not postgres"`.
+
 ## Running Locally & With Docker
 
 ### Local Development

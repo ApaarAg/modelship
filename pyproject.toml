@@ -50,6 +50,9 @@ packages = ["src/modelship"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "postgres: PostgreSQL 16 integration tests requiring MODELSHIP_TEST_POSTGRES_URL",
+]
 
 [tool.ruff]
 target-version = "py312"

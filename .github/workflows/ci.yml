@@ -51,11 +51,18 @@ jobs:
           uv run alembic downgrade 0002_monitoring_tables
           uv run alembic upgrade head
 
+      - name: Run PostgreSQL 16 integration tests
+        env:
+          MODELSHIP_TEST_POSTGRES_URL: postgresql+psycopg://modelship:modelship_ci_password@localhost:5432/modelship_ci
+          MODELSHIP_REQUIRE_POSTGRES: "1"
+        run: |
+          uv run pytest -m postgres -v
+
       - name: Run full pytest suite
         env:
           MODELSHIP_TEST_POSTGRES_URL: postgresql+psycopg://modelship:modelship_ci_password@localhost:5432/modelship_ci
         run: |
-          uv run pytest -q
+          uv run pytest -q -m "not postgres"
 
   isolated-serve-and-docker:
     runs-on: ubuntu-latest
