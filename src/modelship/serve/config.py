@@ -24,6 +24,7 @@ class ServingSettings(BaseSettings):
     port: int = Field(default=8000, ge=1, le=65535)
     max_request_bytes: int = Field(default=5 * 1024 * 1024, ge=1024)
     max_batch_size: int = Field(default=32, ge=1)
+    max_image_pixels: int = Field(default=25_000_000, ge=1024)
     database_url: str | None = None
     persistence_mode: PersistenceMode = "serve_unrecorded"
     require_database_ready: bool = False

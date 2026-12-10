@@ -108,6 +108,12 @@ def _build_and_deploy_release(
         == 200
     )
     assert client.post(f"/v1/releases/{release_id}/verify", headers=oh).status_code == 200
+    apr = client.post(
+        f"/v1/releases/{release_id}/promotion-requests",
+        headers=oh,
+        json={"target_environment": "staging", "reason": f"Request promotion of {release_id}"},
+    )
+    assert apr.status_code == 201, apr.text
     assert (
         client.post(
             f"/v1/releases/{release_id}/promotions",
@@ -115,10 +121,7 @@ def _build_and_deploy_release(
             json={
                 "target_environment": "staging",
                 "reason": f"Promote {release_id} to staging",
-                "requested_by": "operator_user",
-                "approved_by": "approver_user",
-                "policy_mode": "team",
-                "require_distinct_approver": True,
+                "approval_request_id": apr.json()["request_id"],
                 "confirm": True,
                 "activate": True,
             },
@@ -262,7 +265,17 @@ def test_full_http_lifecycle_and_safe_rollback_execution(tmp_path: Path) -> None
             == 403
         )
 
-        # Approver authorizes rollback back to rel-rb-1 with SoD
+        # Operator requests rollback; approver authorizes back to rel-rb-1 with server SoD
+        rb_req = client.post(
+            "/v1/rollbacks/requests",
+            headers=oh,
+            json={
+                "target_release_id": "rel-rb-1",
+                "target_environment": "staging",
+                "reason": "Accuracy degraded after deploying v2",
+            },
+        )
+        assert rb_req.status_code == 201, rb_req.text
         auth_rb = client.post(
             "/v1/rollbacks/authorize",
             headers=ah,
@@ -270,15 +283,14 @@ def test_full_http_lifecycle_and_safe_rollback_execution(tmp_path: Path) -> None
                 "target_release_id": "rel-rb-1",
                 "target_environment": "staging",
                 "reason": "Accuracy degraded after deploying v2",
-                "requested_by": "operator_user",
-                "approved_by": "approver_user",
-                "policy_mode": "team",
-                "require_distinct_approver": True,
+                "approval_request_id": rb_req.json()["request_id"],
                 "confirm": True,
             },
         )
         assert auth_rb.status_code == 201, auth_rb.text
         rb_id = auth_rb.json()["rollback_id"]
+        assert auth_rb.json()["requested_by"] == "operator_user"
+        assert auth_rb.json()["approved_by"] == "approver_user"
         assert auth_rb.json()["execution_status"] == "NOT_EXECUTED"
 
         # Execute without confirm=True rejected cleanly
@@ -397,6 +409,16 @@ def test_rollback_blocks_tampered_auth_revoked_release_and_concurrency(tmp_path:
         )
 
         # Authorize rollback to rel-t1
+        rb_req = client.post(
+            "/v1/rollbacks/requests",
+            headers=oh,
+            json={
+                "target_release_id": "rel-t1",
+                "target_environment": "staging",
+                "reason": "Operator rollback request",
+            },
+        )
+        assert rb_req.status_code == 201
         auth_rb = client.post(
             "/v1/rollbacks/authorize",
             headers=ah,
@@ -404,10 +426,7 @@ def test_rollback_blocks_tampered_auth_revoked_release_and_concurrency(tmp_path:
                 "target_release_id": "rel-t1",
                 "target_environment": "staging",
                 "reason": "Safety test rollback",
-                "requested_by": "operator_user",
-                "approved_by": "approver_user",
-                "policy_mode": "team",
-                "require_distinct_approver": True,
+                "approval_request_id": rb_req.json()["request_id"],
                 "confirm": True,
             },
         )
@@ -451,6 +470,16 @@ def test_rollback_blocks_tampered_auth_revoked_release_and_concurrency(tmp_path:
             ).status_code
             == 200
         )
+        rev_req = client.post(
+            "/v1/rollbacks/requests",
+            headers=oh,
+            json={
+                "target_release_id": "rel-t1",
+                "target_environment": "staging",
+                "reason": "Should fail after release revocation",
+            },
+        )
+        assert rev_req.status_code == 201
         revoked_auth = client.post(
             "/v1/rollbacks/authorize",
             headers=ah,
@@ -458,10 +487,7 @@ def test_rollback_blocks_tampered_auth_revoked_release_and_concurrency(tmp_path:
                 "target_release_id": "rel-t1",
                 "target_environment": "staging",
                 "reason": "Should fail because revoked",
-                "requested_by": "operator_user",
-                "approved_by": "approver_user",
-                "policy_mode": "team",
-                "require_distinct_approver": True,
+                "approval_request_id": rev_req.json()["request_id"],
                 "confirm": True,
             },
         )
@@ -469,3 +495,341 @@ def test_rollback_blocks_tampered_auth_revoked_release_and_concurrency(tmp_path:
     finally:
         client.__exit__(None, None, None)
         _ = TrustPolicy  # explicit reference check
+
+
+def test_p03_authoritative_db_state_overrides_stale_env_file(tmp_path: Path) -> None:
+    """Rollback authorization must observe authoritative DB ACTIVE deployment, not stale JSON."""
+    client, tokens, _db_url, root, _runtime_ctl = _setup_stage78(tmp_path)
+    try:
+        oh = {"Authorization": f"Bearer {tokens['operator']}"}
+        ah = {"Authorization": f"Bearer {tokens['approver']}"}
+        _seed_run(root / "artifacts", root / "data", run_id="run-tiny-002")
+
+        _build_and_deploy_release(
+            client,
+            oh=oh,
+            ah=ah,
+            root=root,
+            run_id="run-tiny-001",
+            candidate_id="cand-sb-1",
+            release_id="rel-sb-1",
+            release_version="1.0.0",
+            export_id="exp-sb-1",
+            package_id="pkg-sb-1",
+            deployment_id="dep-sb-1",
+        )
+        _build_and_deploy_release(
+            client,
+            oh=oh,
+            ah=ah,
+            root=root,
+            run_id="run-tiny-002",
+            candidate_id="cand-sb-2",
+            release_id="rel-sb-2",
+            release_version="2.0.0",
+            export_id="exp-sb-2",
+            package_id="pkg-sb-2",
+            deployment_id="dep-sb-2",
+        )
+
+        # Corrupt legacy environments/staging.json with stale rel-sb-1 pointer
+        env_file = root / "artifacts" / "releases" / "environments" / "staging.json"
+        env_file.write_text(
+            '{"environment": "staging", "active_release_id": "rel-sb-1"}',
+            encoding="utf-8",
+        )
+
+        rb_req = client.post(
+            "/v1/rollbacks/requests",
+            headers=oh,
+            json={
+                "target_release_id": "rel-sb-1",
+                "target_environment": "staging",
+                "reason": "Verify DB overrides stale env file",
+            },
+        )
+        assert rb_req.status_code == 201
+        auth_rb = client.post(
+            "/v1/rollbacks/authorize",
+            headers=ah,
+            json={
+                "target_release_id": "rel-sb-1",
+                "target_environment": "staging",
+                "reason": "Rollback from DB active rel-sb-2 to rel-sb-1",
+                "approval_request_id": rb_req.json()["request_id"],
+                "confirm": True,
+            },
+        )
+        assert auth_rb.status_code == 201, auth_rb.text
+        assert auth_rb.json()["current_active_release_id"] == "rel-sb-2"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_p05b_real_local_rollback_non_colliding_handoff_and_failure_preservation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Real live local-uvicorn rollback avoids port collisions and preserves active on failure."""
+    import socket
+    import urllib.request
+
+    from modelship.control_plane.app import create_control_plane_app
+    from modelship.control_plane.config import ControlPlaneSettings
+    from modelship.control_plane.repositories.auth_repo import AuthRepository
+    from modelship.control_plane.security.authentication import hash_password
+    from modelship.deploy.db import run_migrations
+    from modelship.deploy.manager import stop_local_deployment
+    from modelship.receipts.models import TrustPolicy
+    from modelship.receipts.signing import generate_signing_keypair, save_trust_policy
+
+    monkeypatch.setenv("MODELSHIP_WORK_DIR", str(tmp_path / "work"))
+    db_path = tmp_path / "cp_live_rb.db"
+    db_url = f"sqlite+pysqlite:///{db_path.as_posix()}"
+    run_migrations(db_url)
+    _seed_run(tmp_path / "artifacts", tmp_path / "data", run_id="run-tiny-001")
+    _seed_run(tmp_path / "artifacts", tmp_path / "data", run_id="run-tiny-002")
+
+    from modelship.contracts import PreprocessSpec, PreprocessStep
+
+    valid_pp = PreprocessSpec(
+        pipeline_name="pets-resnet18-imagenet-224",
+        steps=[
+            PreprocessStep(
+                name="exif_and_rgb",
+                kind="image_decode",
+                params={"color_mode": "RGB", "exif_transpose": True},
+            ),
+            PreprocessStep(name="resize_shorter_side", kind="resize", params={"shorter_side": 256}),
+            PreprocessStep(name="center_crop", kind="crop", params={"width": 224, "height": 224}),
+            PreprocessStep(
+                name="imagenet_normalize",
+                kind="normalize",
+                params={"preset": "IMAGENET1K_V1", "rescale_0_1": True},
+            ),
+        ],
+    )
+    for rid in ("run-tiny-001", "run-tiny-002"):
+        (tmp_path / "artifacts" / "runs" / rid / "preprocess_spec.json").write_text(
+            valid_pp.to_canonical_json(), encoding="utf-8"
+        )
+
+    eng = create_db_engine(db_url)
+    sf = sessionmaker(bind=eng, expire_on_commit=False)
+    try:
+        auth_repo = AuthRepository(sf)
+        auth_repo.create_user(
+            username="op_live", password_hash=hash_password("OperatorPass#123"), role="operator"
+        )
+        auth_repo.create_user(
+            username="ap_live", password_hash=hash_password("ApproverPass#123"), role="approver"
+        )
+    finally:
+        eng.dispose()
+
+    keys_dir = tmp_path / "keys"
+    trust_path = tmp_path / "trust" / "trust_policy.json"
+    generate_signing_keypair(
+        "k-live", keys_dir=keys_dir, trust_policy_path=trust_path, trust_key=True
+    )
+    from modelship.receipts.signing import load_trust_policy
+
+    save_trust_policy(
+        load_trust_policy(trust_policy_path=trust_path).model_copy(
+            update={"require_signature": True}
+        ),
+        trust_policy_path=trust_path,
+    )
+    _ = TrustPolicy
+
+    app = create_control_plane_app(
+        ControlPlaneSettings(
+            environment="test",
+            database_url=db_url,
+            work_dir=tmp_path / "work",
+            artifacts_dir=tmp_path / "artifacts",
+            data_dir=tmp_path / "data",
+            keys_dir=keys_dir,
+            trust_policy_path=trust_path,
+            jwt_secret="live-rollback-test-secret-32-chars!!",
+        )
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        live_port = int(s.getsockname()[1])
+
+    client = TestClient(app)
+    client.__enter__()
+    created_deps: list[str] = []
+    try:
+        oh = {
+            "Authorization": "Bearer "
+            + client.post(
+                "/v1/auth/login", json={"username": "op_live", "password": "OperatorPass#123"}
+            ).json()["access_token"]
+        }
+        ah = {
+            "Authorization": "Bearer "
+            + client.post(
+                "/v1/auth/login", json={"username": "ap_live", "password": "ApproverPass#123"}
+            ).json()["access_token"]
+        }
+        ds_payload = _custom_dataset_payload(tmp_path)
+
+        # Build release v1 and v2; package both
+        for idx, run_id in ((1, "run-tiny-001"), (2, "run-tiny-002")):
+            cid = f"cand-live-{idx}"
+            rid = f"rel-live-{idx}"
+            eid = f"exp-live-{idx}"
+            pid = f"pkg-live-{idx}"
+            client.post(
+                "/v1/candidates",
+                headers=oh,
+                json={"run_id": run_id, "candidate_id": cid, "dataset_metadata": ds_payload},
+            )
+            client.post(
+                f"/v1/candidates/{cid}/evaluate",
+                headers=oh,
+                json={
+                    "gate_config": {"min_accuracy": 0.0, "min_sample_count": 1},
+                    "async_mode": False,
+                },
+            )
+            client.post(
+                "/v1/releases",
+                headers=oh,
+                json={"candidate_id": cid, "release_id": rid, "release_version": f"{idx}.0.0"},
+            )
+            client.post(f"/v1/releases/{rid}/sign", headers=ah, json={"key_id": "k-live"})
+            client.post(f"/v1/releases/{rid}/verify", headers=oh)
+            apr = client.post(
+                f"/v1/releases/{rid}/promotion-requests",
+                headers=oh,
+                json={"target_environment": "staging", "reason": f"Promote v{idx}"},
+            ).json()["request_id"]
+            client.post(
+                f"/v1/releases/{rid}/promotions",
+                headers=ah,
+                json={
+                    "target_environment": "staging",
+                    "reason": f"Approve v{idx}",
+                    "approval_request_id": apr,
+                    "confirm": True,
+                    "activate": True,
+                },
+            )
+            client.post("/v1/exports", headers=oh, json={"release_id": rid, "export_id": eid})
+            client.post(
+                "/v1/packages",
+                headers=oh,
+                json={
+                    "release_id": rid,
+                    "environment": "staging",
+                    "export_id": eid,
+                    "package_id": pid,
+                },
+            )
+
+        # Start REAL local-uvicorn deployment v2 on live_port
+        dep2 = client.post(
+            "/v1/deployments",
+            headers=oh,
+            json={
+                "package_id": "pkg-live-2",
+                "environment": "staging",
+                "deployment_id": "dep-live-v2",
+                "mode": "local-uvicorn",
+                "host": "127.0.0.1",
+                "port": live_port,
+            },
+        )
+        assert dep2.status_code == 201, dep2.text
+        created_deps.append("dep-live-v2")
+        with urllib.request.urlopen(f"http://127.0.0.1:{live_port}/health/ready", timeout=3) as r:
+            assert r.status == 200
+
+        # Execute REAL rollback to v1 passing the ALREADY OCCUPIED live_port -> automatic handoff!
+        rb_req = client.post(
+            "/v1/rollbacks/requests",
+            headers=oh,
+            json={
+                "target_release_id": "rel-live-1",
+                "target_environment": "staging",
+                "reason": "Roll back v2 on occupied port",
+            },
+        ).json()["request_id"]
+        rb_auth = client.post(
+            "/v1/rollbacks/authorize",
+            headers=ah,
+            json={
+                "target_release_id": "rel-live-1",
+                "target_environment": "staging",
+                "reason": "Authorize real handoff rollback",
+                "approval_request_id": rb_req,
+                "confirm": True,
+            },
+        )
+        assert rb_auth.status_code == 201, rb_auth.text
+        rb_id = rb_auth.json()["rollback_id"]
+
+        # Real-runtime replacement startup failure (invalid serving config in child env) must
+        # fail execution cleanly while keeping v2 ACTIVE and serving on live_port.
+        with monkeypatch.context() as mp:
+            mp.setenv("MODELSHIP_SERVE_MAX_REQUEST_BYTES", "1")
+            failed_exec = client.post(
+                f"/v1/rollbacks/{rb_id}/execute",
+                headers=ah,
+                json={
+                    "confirm": True,
+                    "mode": "local-uvicorn",
+                    "host": "127.0.0.1",
+                    "port": live_port,
+                },
+            )
+        assert failed_exec.status_code >= 400
+        assert (
+            client.get(f"/v1/rollbacks/{rb_id}", headers=ah).json()["execution_status"] == "FAILED"
+        )
+        active_after_fail = client.get(
+            "/v1/deployments/active?environment=staging", headers=ah
+        ).json()
+        assert active_after_fail["deployment_id"] == "dep-live-v2"
+        assert active_after_fail["release_id"] == "rel-live-2"
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{live_port}/health/ready", timeout=3
+        ) as r_stay:
+            assert r_stay.status == 200
+            r_stay_data = __import__("json").loads(r_stay.read().decode("utf-8"))
+            assert r_stay_data["deployment_id"] == "dep-live-v2"
+
+        # Now execute REAL rollback to v1 passing occupied live_port -> automatic handoff!
+        rb_exec = client.post(
+            f"/v1/rollbacks/{rb_id}/execute",
+            headers=ah,
+            json={"confirm": True, "mode": "local-uvicorn", "host": "127.0.0.1", "port": live_port},
+        )
+        assert rb_exec.status_code == 200, rb_exec.text
+        rb_data = rb_exec.json()
+        assert rb_data["execution_status"] == "SUCCEEDED"
+        new_dep_id = rb_data["executed_deployment_id"]
+        created_deps.append(new_dep_id)
+
+        active = client.get("/v1/deployments/active?environment=staging", headers=ah).json()
+        assert active["deployment_id"] == new_dep_id
+        assert active["release_id"] == "rel-live-1"
+        handoff_port = active["deployment_metadata"]["port"]
+        assert handoff_port != live_port
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{handoff_port}/health/ready", timeout=3
+        ) as r2:
+            assert r2.status == 200
+            r2_data = __import__("json").loads(r2.read().decode("utf-8"))
+            assert r2_data["release_id"] == "rel-live-1"
+    finally:
+        import contextlib
+
+        for dep_id in created_deps:
+            with contextlib.suppress(Exception):
+                stop_local_deployment(dep_id)
+        client.__exit__(None, None, None)

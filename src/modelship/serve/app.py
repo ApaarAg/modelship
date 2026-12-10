@@ -2,7 +2,7 @@
 
 import secrets
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -46,7 +46,7 @@ class RequestLimitAndIDMiddleware:
         self,
         app: ASGIApp,
         *,
-        max_request_bytes: int,
+        max_request_bytes: int | Callable[[], int],
         metrics_registry: MetricsRegistry | None = None,
         enable_metrics: bool = True,
     ) -> None:
@@ -54,6 +54,11 @@ class RequestLimitAndIDMiddleware:
         self.max_request_bytes = max_request_bytes
         self.metrics_registry = metrics_registry
         self.enable_metrics = enable_metrics
+
+    def _current_max_request_bytes(self) -> int:
+        if callable(self.max_request_bytes):
+            return int(self.max_request_bytes())
+        return int(self.max_request_bytes)
 
     def _record_http_error(self, scope: Scope, status_code: int) -> None:
         if not self.enable_metrics or self.metrics_registry is None or status_code < 400:
@@ -83,23 +88,21 @@ class RequestLimitAndIDMiddleware:
         scope.setdefault("state", {})
         scope["state"]["request_id"] = req_id
 
+        max_bytes = self._current_max_request_bytes()
         content_len_raw = headers.get(b"content-length")
         if content_len_raw is not None:
             try:
                 content_len = int(content_len_raw.decode("ascii"))
             except ValueError:
                 content_len = -1
-            if content_len < 0 or content_len > self.max_request_bytes:
+            if content_len < 0 or content_len > max_bytes:
                 self._record_http_error(scope, status.HTTP_413_CONTENT_TOO_LARGE)
                 resp = JSONResponse(
                     status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                     content=ErrorResponse(
                         request_id=req_id,
                         error_code="payload_too_large",
-                        message=(
-                            "Request exceeds maximum allowed size "
-                            f"({self.max_request_bytes} bytes)."
-                        ),
+                        message=f"Request exceeds maximum allowed size ({max_bytes} bytes).",
                     ).model_dump(mode="python"),
                     headers={"X-Request-ID": req_id},
                 )
@@ -114,10 +117,9 @@ class RequestLimitAndIDMiddleware:
             if message["type"] == "http.request":
                 body = message.get("body", b"")
                 total_bytes += len(body)
-                if total_bytes > self.max_request_bytes:
+                if total_bytes > max_bytes:
                     raise _PayloadTooLargeError(
-                        "Request body exceeds maximum allowed size "
-                        f"({self.max_request_bytes} bytes)."
+                        f"Request body exceeds maximum allowed size ({max_bytes} bytes)."
                     )
             return message
 
@@ -225,7 +227,7 @@ def create_app(
     api.state.metrics_registry = service.metrics_registry
     api.add_middleware(
         RequestLimitAndIDMiddleware,
-        max_request_bytes=cfg.max_request_bytes,
+        max_request_bytes=service.effective_max_request_bytes,
         metrics_registry=service.metrics_registry,
         enable_metrics=cfg.enable_metrics,
     )

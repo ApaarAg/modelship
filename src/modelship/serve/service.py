@@ -166,6 +166,7 @@ class InferenceService:
                 self.settings.package_dir,
                 keys_dir=self.settings.keys_dir,
                 trust_policy=policy,
+                max_image_pixels=self.settings.max_image_pixels,
             )
             self.package_verified = True
             if self.deployment_id is None:
@@ -487,6 +488,13 @@ class InferenceService:
                 extra={"release_id": manifest.release_id, "error_type": type(exc).__name__},
             )
         return outcomes
+
+    def effective_max_request_bytes(self) -> int:
+        """Enforce stricter of runtime settings and ServingPackageConfig request byte limits."""
+        manifest = self.runtime.manifest
+        if manifest is None:
+            return self.settings.max_request_bytes
+        return min(self.settings.max_request_bytes, manifest.serving_config.max_request_bytes)
 
     def predict(
         self,

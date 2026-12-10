@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import json
+import socket
 import threading
 import uuid
 from datetime import UTC, datetime
@@ -14,10 +15,12 @@ from modelship.control_plane.pagination import (
     PaginationParams,
     build_paginated_response,
 )
+from modelship.control_plane.repositories.approval_repo import ApprovalRequestRepository
 from modelship.control_plane.repositories.metadata_repo import ControlPlaneMetadataRepository
 from modelship.control_plane.repositories.rollback_repo import RollbackRepository
 from modelship.control_plane.schemas.rollbacks import (
     AuthorizeRollbackRequest,
+    CreateRollbackRequestBody,
     ExecuteRollbackRequest,
 )
 from modelship.control_plane.services.artifact_store import ArtifactStore, validate_safe_id
@@ -26,6 +29,7 @@ from modelship.control_plane.services.deployment_service import (
     LocalRuntimeController,
     RuntimeController,
 )
+from modelship.deploy.models import DeploymentRecord
 from modelship.deploy.package import verify_deployment_package
 from modelship.deploy.repository import DeploymentRepository
 from modelship.exceptions import (
@@ -41,6 +45,48 @@ from modelship.receipts.models import AuthorizationPolicy, RollbackAuthorization
 from modelship.receipts.signing import load_trust_policy
 from modelship.receipts.store import atomic_write_text, exclusive_file_lock
 from modelship.receipts.verification import verify_release_receipt
+
+
+def _port_is_in_use(host: str, port: int) -> bool:
+    bind_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind((bind_host, port))
+            return False
+        except OSError:
+            return True
+
+
+def _allocate_free_port(host: str, *, avoid_port: int | None = None) -> int:
+    bind_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    for _ in range(8):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((bind_host, 0))
+            candidate = int(sock.getsockname()[1])
+            if candidate != avoid_port:
+                return candidate
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((bind_host, 0))
+        return int(sock.getsockname()[1])
+
+
+def _resolve_handoff_port(
+    *,
+    host: str,
+    requested_port: int,
+    prev_active: DeploymentRecord | None,
+    mode: str,
+) -> int:
+    if mode != "local-uvicorn":
+        return requested_port
+    prev_port: int | None = None
+    if prev_active is not None:
+        raw_port = (prev_active.deployment_metadata or {}).get("port")
+        if isinstance(raw_port, int):
+            prev_port = raw_port
+    if prev_port == requested_port or _port_is_in_use(host, requested_port):
+        return _allocate_free_port(host, avoid_port=requested_port)
+    return requested_port
 
 
 class RollbackService:
@@ -59,6 +105,8 @@ class RollbackService:
         trust_policy_path: Path,
         rollback_lock: threading.Lock,
         runtime_controller: RuntimeController | None = None,
+        approval_repo: ApprovalRequestRepository | None = None,
+        authorization_policy: AuthorizationPolicy | None = None,
     ) -> None:
         self._repo = rollback_repo
         self._meta = metadata_repo
@@ -70,6 +118,21 @@ class RollbackService:
         self._trust_policy_path = Path(trust_policy_path)
         self._lock = rollback_lock
         self._runtime: RuntimeController = runtime_controller or LocalRuntimeController()
+        self._approval_repo = approval_repo
+        self._auth_policy = authorization_policy or AuthorizationPolicy(
+            mode="team",
+            require_distinct_approver=True,
+        )
+
+    def _authoritative_active_override(
+        self, environment: str
+    ) -> tuple[str | None, str | None] | None:
+        active_dep = self._deploy_repo.get_active_deployment(environment)
+        if active_dep is not None:
+            return active_dep.release_id, active_dep.promotion_id
+        if self._deploy_repo.list_deployments(environment=environment):
+            return None, None
+        return None
 
     def _active_trust_policy(self) -> TrustPolicy:
         return load_trust_policy(trust_policy_path=self._trust_policy_path)
@@ -130,6 +193,46 @@ class RollbackService:
             )
         return row
 
+    def request_rollback(
+        self,
+        payload: CreateRollbackRequestBody,
+        *,
+        actor_id: str,
+        actor_username: str,
+        actor_role: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        if self._approval_repo is None:
+            raise AuthorizationError("Approval request repository is unavailable.")
+        safe_target_id = validate_safe_id(payload.target_release_id, label="target_release_id")
+        rel_dir = self._store.resolve_release_dir(safe_target_id)
+        if self._meta.get_release(rel_dir.name) is None:
+            self._store.index_release_dir(rel_dir)
+        row = self._approval_repo.create_request(
+            action_type="ROLLBACK",
+            target_release_id=rel_dir.name,
+            target_environment=payload.target_environment,
+            requested_by_user_id=actor_id,
+            requested_by_username=actor_username,
+            reason=payload.reason,
+        )
+        self._audit.record(
+            actor_id=actor_id,
+            actor_role=actor_role,
+            action="rollback.request",
+            resource_type="approval_request",
+            resource_id=str(row["request_id"]),
+            outcome="SUCCESS",
+            request_id=request_id,
+            reason=payload.reason,
+            details={
+                "target_release_id": rel_dir.name,
+                "environment": payload.target_environment,
+                "requested_by": actor_username,
+            },
+        )
+        return row
+
     def authorize_rollback(
         self,
         payload: AuthorizeRollbackRequest,
@@ -140,14 +243,37 @@ class RollbackService:
         request_id: str,
     ) -> dict[str, Any]:
         safe_target_id = validate_safe_id(payload.target_release_id, label="target_release_id")
-        policy = AuthorizationPolicy(
-            mode=payload.policy_mode,
-            require_distinct_approver=payload.require_distinct_approver,
-        )
-        requested_by = payload.requested_by or actor_username
-        approved_by = payload.approved_by or (
-            actor_username if payload.policy_mode == "solo" else None
-        )
+        policy = self._auth_policy
+        enforce_distinct = policy.mode == "team" and policy.require_distinct_approver
+
+        approval_req: dict[str, Any] | None = None
+        if payload.approval_request_id is not None:
+            if self._approval_repo is None:
+                raise AuthorizationError("Approval request repository is unavailable.")
+            safe_apr_id = validate_safe_id(payload.approval_request_id, label="approval_request_id")
+            approval_req = self._approval_repo.validate_request_for_approval(
+                safe_apr_id,
+                action_type="ROLLBACK",
+                target_release_id=safe_target_id,
+                target_environment=payload.target_environment,
+                approver_user_id=actor_id,
+                approver_username=actor_username,
+                require_distinct_actor=enforce_distinct,
+            )
+            requested_by = str(approval_req["requested_by_username"])
+        elif enforce_distinct:
+            raise AuthorizationError(
+                "Team separation-of-duties requires an approval_request_id created by a distinct "
+                "authenticated requester.",
+                details={
+                    "target_release_id": safe_target_id,
+                    "environment": payload.target_environment,
+                },
+            )
+        else:
+            requested_by = actor_username
+
+        approved_by = actor_username
         rb_obj = authorize_rollback(
             safe_target_id,
             target_environment=payload.target_environment,
@@ -160,6 +286,7 @@ class RollbackService:
             output_dir=self._store.releases_root,
             keys_dir=self._keys_dir,
             trust_policy=self._active_trust_policy(),
+            active_release_override=self._authoritative_active_override(payload.target_environment),
         )
         rb_file = self._store.releases_root / "rollbacks" / f"{rb_obj.rollback_id}.json"
         sha = hashlib.sha256(rb_file.read_bytes()).hexdigest()
@@ -175,6 +302,11 @@ class RollbackService:
             payload=rb_obj.model_dump(mode="json"),
             authorized_at=rb_obj.authorized_at,
         )
+        if approval_req is not None and self._approval_repo is not None:
+            self._approval_repo.mark_consumed(
+                str(approval_req["request_id"]),
+                consumed_resource_id=rb_obj.rollback_id,
+            )
         self._audit.record(
             actor_id=actor_id,
             actor_role=actor_role,
@@ -188,6 +320,13 @@ class RollbackService:
                 "target_release_id": rb_obj.target_release_id,
                 "environment": rb_obj.target_environment,
                 "previous_active_release_id": rb_obj.current_active_release_id,
+                "policy_mode": policy.mode,
+                "require_distinct_approver": policy.require_distinct_approver,
+                "requested_by": requested_by,
+                "approved_by": approved_by,
+                "approval_request_id": (
+                    str(approval_req["request_id"]) if approval_req is not None else None
+                ),
             },
         )
         return row
@@ -378,7 +517,14 @@ class RollbackService:
                         details={"package_id": manifest.package_id},
                     )
 
-                # 4. Activate target runtime cleanly (previous active stays intact if this fails)
+                # 4. Activate target runtime on a non-colliding handoff port while previous
+                # stays live; stop previous runtime only after readiness & DB activation.
+                handoff_port = _resolve_handoff_port(
+                    host=payload.host,
+                    requested_port=payload.port,
+                    prev_active=prev_active,
+                    mode=payload.mode,
+                )
                 new_dep_id = f"dep-rb-{uuid.uuid4().hex[:10]}"
                 new_dep = self._runtime.start(
                     package_dir=pkg_dir,
@@ -387,23 +533,24 @@ class RollbackService:
                     database_url=self._db_url,
                     mode=payload.mode,
                     host=payload.host,
-                    port=payload.port,
+                    port=handoff_port,
                     persistence_mode=payload.persistence_mode,
                     keys_dir=self._keys_dir,
                     trust_policy=policy,
+                    trust_policy_path=self._trust_policy_path,
+                    require_signature=policy.require_signature,
                 )
 
-                # Stop previous local runtime process after verified replacement is ACTIVE
-                if prev_dep_id and prev_dep_id != new_dep.deployment_id:
-                    with contextlib.suppress(Exception):
-                        self._runtime.stop(prev_dep_id)
-
-                # 5. Synchronize active release pointer & persist SUCCEEDED + CONSUMED state
+                # 5. Synchronize active release pointer, then stop superseded runtime process
                 self._update_environment_release_state(
                     target_release_id=target_rel_id,
                     environment=env,
                     rollback_id=safe_rb_id,
                 )
+                if prev_dep_id and prev_dep_id != new_dep.deployment_id:
+                    with contextlib.suppress(Exception):
+                        self._runtime.stop(prev_dep_id)
+
                 completed = self._repo.complete_execution(
                     safe_rb_id,
                     succeeded=True,
@@ -423,6 +570,8 @@ class RollbackService:
                         "environment": env,
                         "previous_deployment_id": prev_dep_id,
                         "executed_deployment_id": new_dep.deployment_id,
+                        "requested_port": payload.port,
+                        "handoff_port": handoff_port,
                     },
                 )
                 return completed

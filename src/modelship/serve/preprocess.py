@@ -2,6 +2,8 @@
 
 import base64
 import io
+import threading
+import warnings
 from typing import Any, Protocol
 
 import numpy as np
@@ -9,6 +11,11 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from modelship.contracts.models import FeatureSpec, ModelIOSpec, PreprocessSpec
 from modelship.exceptions import DeploymentPackageError, ServingError
+
+DEFAULT_MAX_IMAGE_PIXELS = 25_000_000
+_PIL_LIMIT_LOCK = threading.Lock()
+if Image.MAX_IMAGE_PIXELS is None:
+    Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
@@ -163,11 +170,19 @@ class ImageClassificationPreprocessor:
 
     adapter_name: str = "image_classification"
 
-    def __init__(self, spec: PreprocessSpec, io_spec: ModelIOSpec) -> None:
+    def __init__(
+        self,
+        spec: PreprocessSpec,
+        io_spec: ModelIOSpec,
+        *,
+        max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+    ) -> None:
         if len(io_spec.inputs) != 1:
             raise DeploymentPackageError(
                 "ImageClassificationPreprocessor supports single image-tensor input only."
             )
+        if max_image_pixels < 1:
+            raise DeploymentPackageError("max_image_pixels must be positive.")
         in_spec = io_spec.inputs[0]
         if len(in_spec.shape) != 4 or in_spec.shape[1] != 3:
             raise DeploymentPackageError(
@@ -176,6 +191,7 @@ class ImageClassificationPreprocessor:
             )
 
         self._in_spec = in_spec
+        self._max_image_pixels = int(max_image_pixels)
         self._exif_transpose = True
         self._shorter_side: int | None = None
         self._crop_width: int | None = None
@@ -237,29 +253,78 @@ class ImageClassificationPreprocessor:
                 f"{in_spec.shape}."
             )
 
-    def _transform_single_b64(self, b64_payload: str) -> np.ndarray:
+    def _decode_bounded_image(self, b64_payload: str) -> tuple[np.ndarray, int]:
         try:
             raw_bytes = base64.b64decode(b64_payload, validate=True)
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                oriented = ImageOps.exif_transpose(img) if self._exif_transpose else img
-                rgb = oriented.convert("RGB")
-        except (ValueError, UnidentifiedImageError, OSError, SyntaxError) as exc:
-            raise ServingError(f"Invalid base64 image payload: {exc}") from exc
+        except (ValueError, SyntaxError) as exc:
+            raise ServingError(f"Invalid base64 image payload: {type(exc).__name__}") from exc
+
+        try:
+            img: Image.Image | None = None
+            oriented: Image.Image | None = None
+            try:
+                # Hold _PIL_LIMIT_LOCK only for shared Image.MAX_IMAGE_PIXELS & header checks
+                # so EXIF transposition and RGB decoding run concurrently across threads.
+                with _PIL_LIMIT_LOCK:
+                    prev_limit = Image.MAX_IMAGE_PIXELS
+                    effective_limit = (
+                        self._max_image_pixels
+                        if prev_limit is None
+                        else min(prev_limit, self._max_image_pixels)
+                    )
+                    Image.MAX_IMAGE_PIXELS = effective_limit
+                    try:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("error", Image.DecompressionBombWarning)
+                            img = Image.open(io.BytesIO(raw_bytes))
+                            w, h = img.size
+                    finally:
+                        Image.MAX_IMAGE_PIXELS = prev_limit
+
+                if w <= 0 or h <= 0:
+                    raise ServingError("Image has non-positive dimensions.")
+                pixel_count = w * h
+                if pixel_count > self._max_image_pixels:
+                    raise ServingError(
+                        f"Image pixel count ({pixel_count}) exceeds maximum allowed "
+                        f"limit ({self._max_image_pixels})."
+                    )
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", Image.DecompressionBombWarning)
+                    oriented = ImageOps.exif_transpose(img) if self._exif_transpose else img
+                    rgb = oriented.convert("RGB")
+            finally:
+                if oriented is not None and oriented is not img:
+                    oriented.close()
+                if img is not None:
+                    img.close()
+        except ServingError:
+            raise
+        except (
+            Image.DecompressionBombError,
+            Image.DecompressionBombWarning,
+            ValueError,
+            UnidentifiedImageError,
+            OSError,
+            SyntaxError,
+        ) as exc:
+            raise ServingError(f"Invalid or unsafe image payload: {type(exc).__name__}") from exc
 
         assert self._shorter_side is not None
         assert self._crop_width is not None
         assert self._crop_height is not None
 
-        w, h = rgb.size
-        if w <= 0 or h <= 0:
+        rw_in, rh_in = rgb.size
+        if rw_in <= 0 or rh_in <= 0:
             raise ServingError("Image has non-positive dimensions.")
         # Match torchvision.transforms.Resize(shorter_side) aspect-preserving scaling
-        if w < h:
+        if rw_in < rh_in:
             new_w = self._shorter_side
-            new_h = int(self._shorter_side * h / w)
+            new_h = int(self._shorter_side * rh_in / rw_in)
         else:
             new_h = self._shorter_side
-            new_w = int(self._shorter_side * w / h)
+            new_w = int(self._shorter_side * rw_in / rh_in)
         resized = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
         # Match torchvision.transforms.CenterCrop((crop_height, crop_width))
@@ -270,7 +335,11 @@ class ImageClassificationPreprocessor:
 
         arr = np.asarray(cropped, dtype=np.float32) / 255.0  # HWC in [0, 1]
         chw = np.transpose(arr, (2, 0, 1))
-        return (chw - IMAGENET_MEAN) / IMAGENET_STD
+        return (chw - IMAGENET_MEAN) / IMAGENET_STD, pixel_count
+
+    def _transform_single_b64(self, b64_payload: str) -> np.ndarray:
+        tensor, _ = self._decode_bounded_image(b64_payload)
+        return tensor
 
     def prepare_inputs(self, raw_inputs: dict[str, Any]) -> dict[str, np.ndarray]:
         feat_name = self._in_spec.name
@@ -284,7 +353,19 @@ class ImageClassificationPreprocessor:
                 or not all(isinstance(x, str) for x in items)
             ):
                 raise ServingError("'images_base64' must be a non-empty list of base64 strings.")
-            batch = np.stack([self._transform_single_b64(item) for item in items], axis=0)
+            batch_pixel_budget = self._max_image_pixels * 4
+            cumulative_pixels = 0
+            tensors: list[np.ndarray] = []
+            for item in items:
+                tensor, px = self._decode_bounded_image(item)
+                cumulative_pixels += px
+                if cumulative_pixels > batch_pixel_budget:
+                    raise ServingError(
+                        f"Batch image pixel total ({cumulative_pixels}) exceeds maximum allowed "
+                        f"budget ({batch_pixel_budget})."
+                    )
+                tensors.append(tensor)
+            batch = np.stack(tensors, axis=0)
             return {feat_name: np.ascontiguousarray(batch.astype(np.float32, copy=False))}
 
         if set(raw_inputs.keys()) != {feat_name}:
@@ -295,9 +376,14 @@ class ImageClassificationPreprocessor:
         return {feat_name: coerce_and_validate_tensor(raw_inputs[feat_name], self._in_spec)}
 
 
-def build_preprocessor(spec: PreprocessSpec, io_spec: ModelIOSpec) -> InputPreprocessor:
+def build_preprocessor(
+    spec: PreprocessSpec,
+    io_spec: ModelIOSpec,
+    *,
+    max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+) -> InputPreprocessor:
     """Build a strict, fail-closed ``InputPreprocessor`` matching ``spec`` and ``io_spec``."""
     kinds = {step.kind for step in spec.steps}
     if kinds & {"image_decode", "resize", "crop", "normalize"}:
-        return ImageClassificationPreprocessor(spec, io_spec)
+        return ImageClassificationPreprocessor(spec, io_spec, max_image_pixels=max_image_pixels)
     return TensorPreprocessor(spec, io_spec)
