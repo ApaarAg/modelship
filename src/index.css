@@ -112,3 +112,45 @@
   --sidebar-border: rgba(255, 255, 255, 0.16);
   --sidebar-ring: rgba(255, 255, 255, 0.45);
 }
+
+@layer components {
+  .console-panel {
+    position: relative;
+    background-color: rgba(24, 24, 24, 0.82);
+    background-image: radial-gradient(
+      380px circle at var(--backlight-vx, -999px) var(--backlight-vy, -999px),
+      rgba(255, 255, 255, calc(0.055 * var(--backlight-alpha, 0.26))),
+      transparent 68%
+    );
+    background-attachment: fixed;
+  }
+
+  .console-panel::before {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    padding: 1px;
+    pointer-events: none;
+    background-image: radial-gradient(
+      380px circle at var(--backlight-vx, -999px) var(--backlight-vy, -999px),
+      rgba(255, 255, 255, calc(0.46 * var(--backlight-alpha, 0.26))),
+      rgba(255, 255, 255, calc(0.09 * var(--backlight-alpha, 0.26))) 46%,
+      transparent 76%
+    );
+    background-attachment: fixed;
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    z-index: 1;
+  }
+
+  .console-metric-cell {
+    position: relative;
+    background-image: radial-gradient(
+      320px circle at var(--backlight-vx, -999px) var(--backlight-vy, -999px),
+      rgba(255, 255, 255, calc(0.055 * var(--backlight-alpha, 0.26))),
+      transparent 66%
+    );
+    background-attachment: fixed;
+  }
+}

@@ -2,6 +2,7 @@
 "use client";
 
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import type { PanelId } from "@/components/originkit/ui/hero-32/info-modal";
 
 const SECTION_LINKS = [
@@ -62,6 +63,15 @@ export const Navbar = ({ onOpenPanel }: NavbarProps) => {
               Documentation
             </button>
           </li>
+          <li>
+            <button
+              type="button"
+              onClick={() => handlePanel("contact")}
+              className={`inline-flex min-h-10 items-center whitespace-nowrap shrink-0 ${LINK} ${CONTROL}`}
+            >
+              Contact
+            </button>
+          </li>
         </ul>
 
         <button
@@ -87,13 +97,12 @@ export const Navbar = ({ onOpenPanel }: NavbarProps) => {
           </svg>
         </button>
 
-        <button
-          type="button"
-          onClick={() => handlePanel("contact")}
-          className={`hidden h-[40px] shrink-0 items-center justify-center whitespace-nowrap border border-solid border-white/35 px-5 font-geist text-[13px] leading-[18px] font-medium text-white hover:border-white/70 hover:bg-white/[0.04] desktop-sm:inline-flex ${CONTROL}`}
+        <Link
+          to="/console"
+          className={`hidden h-[40px] shrink-0 items-center justify-center whitespace-nowrap border border-solid border-white/40 bg-white/[0.06] px-5 font-geist text-[13px] leading-[18px] font-medium text-white hover:border-white/75 hover:bg-white/[0.12] desktop-sm:inline-flex ${CONTROL}`}
         >
-          Contact
-        </button>
+          Open Console
+        </Link>
       </nav>
 
       {menuOpen && (
@@ -123,14 +132,23 @@ export const Navbar = ({ onOpenPanel }: NavbarProps) => {
                 Documentation
               </button>
             </li>
+            <li>
+              <button
+                type="button"
+                onClick={() => handlePanel("contact")}
+                className={`flex min-h-[44px] w-full items-center whitespace-nowrap text-left ${LINK} ${CONTROL}`}
+              >
+                Contact
+              </button>
+            </li>
           </ul>
-          <button
-            type="button"
-            onClick={() => handlePanel("contact")}
-            className={`mt-3 inline-flex h-[44px] w-full items-center justify-center whitespace-nowrap border border-solid border-white/35 font-geist text-[13px] font-medium text-white hover:border-white/70 ${CONTROL}`}
+          <Link
+            to="/console"
+            onClick={() => setMenuOpen(false)}
+            className={`mt-3 inline-flex h-[44px] w-full items-center justify-center whitespace-nowrap border border-solid border-white/40 bg-white/[0.06] font-geist text-[13px] font-medium text-white hover:border-white/75 ${CONTROL}`}
           >
-            Contact
-          </button>
+            Open Console
+          </Link>
         </div>
       )}
     </header>

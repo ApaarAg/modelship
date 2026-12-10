@@ -2,7 +2,10 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import BloomWaveText from "@/components/originkit/ui/bloom-wave-text";
+import MaskedHeading from "@/components/reactbits/MaskedHeading";
+import maskedHeadingTexture from "@/assets/images/masked_heading_texture_1796910740519.jpg";
 import { ArchitectureSection } from "@/components/originkit/ui/hero-32/architecture-section";
 import { AsciiPortrait } from "@/components/originkit/ui/hero-32/ascii-portrait";
 import { InfoModal, type PanelId } from "@/components/originkit/ui/hero-32/info-modal";
@@ -235,6 +238,71 @@ export const SectionHero = () => {
           <PlatformSection />
           <ArchitectureSection />
 
+          {/* Closing Display Band with MaskedHeading Spotlight & Parallax */}
+          <section
+            aria-labelledby="console-showcase-heading"
+            data-testid="masked-heading-showcase"
+            className={`relative overflow-hidden border-t ${RULE} bg-[#1c1c1c] px-[25px] py-[48px] ipad:px-[48px] ipad:py-[64px] desktop-sm:px-[41px] desktop-sm:py-[76px]`}
+          >
+            <div className="flex flex-col gap-6 desktop-sm:flex-row desktop-sm:items-end desktop-sm:justify-between">
+              <div className="min-w-0 flex-1">
+                <p className="font-geist text-[13px] leading-[20px] font-medium text-white/55 ipad:text-[14px]">
+                  ModelShip Control Plane
+                </p>
+
+                <MaskedHeading
+                  id="console-showcase-heading"
+                  text="Ship Models With Proof."
+                  tag="h2"
+                  mediaType="image"
+                  src={maskedHeadingTexture}
+                  fillScale={1.32}
+                  parallax={30}
+                  drift={16}
+                  hoverZoom={0.05}
+                  brightness={1.65}
+                  saturation={0}
+                  spotlight
+                  spotlightRadius={240}
+                  outline
+                  outlineColor="rgba(255, 255, 255, 0.42)"
+                  outlineWidth={1}
+                  reveal="rise"
+                  duration={1.0}
+                  stagger={0.08}
+                  trigger="view"
+                  align="left"
+                  weight={600}
+                  tracking={-0.025}
+                  lineHeight={1.04}
+                  textScale={0.084}
+                  className="mt-2.5 max-w-[920px] font-gemunu"
+                />
+
+                <p className="mt-4 max-w-[60ch] font-geist text-[14px] leading-[22px] text-white/65 ipad:text-[15px]">
+                  Inspect experiments, verify candidate artifacts against quality gates, authorize
+                  cryptographically signed releases, and monitor production serving in one unified
+                  console.
+                </p>
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-3">
+                <Link
+                  to="/console"
+                  className="inline-flex h-[42px] cursor-pointer items-center justify-center border border-solid border-[#d9d9d9] bg-[#d9d9d9] px-5 font-geist text-[13px] font-medium text-[#232323] transition-opacity duration-150 hover:opacity-90 whitespace-nowrap shrink-0"
+                >
+                  Open Console
+                </Link>
+                <Link
+                  to="/console/api-docs"
+                  className="inline-flex h-[42px] cursor-pointer items-center justify-center border border-solid border-white/30 px-5 font-geist text-[13px] font-medium text-white transition-colors duration-150 hover:border-white/70 whitespace-nowrap shrink-0"
+                >
+                  Explore API Spec
+                </Link>
+              </div>
+            </div>
+          </section>
+
           <footer
             className={`border-t ${RULE} px-[25px] py-[28px] ipad:px-[48px] desktop-sm:px-[41px]`}
           >
@@ -277,10 +345,16 @@ export const SectionHero = () => {
                 <button
                   type="button"
                   onClick={() => setActivePanel("contact")}
-                  className="inline-flex h-[40px] cursor-pointer items-center justify-center border border-solid border-white/30 px-4 font-geist text-[13px] font-medium text-white transition-colors duration-150 hover:border-white/70 hover:bg-white/[0.04] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-10 cursor-pointer items-center font-geist text-[13px] text-white/70 underline-offset-4 hover:text-white hover:underline whitespace-nowrap shrink-0"
                 >
                   Contact
                 </button>
+                <Link
+                  to="/console"
+                  className="inline-flex h-[40px] cursor-pointer items-center justify-center border border-solid border-white/35 bg-white/[0.06] px-4 font-geist text-[13px] font-medium text-white transition-colors duration-150 hover:border-white/70 hover:bg-white/[0.12] whitespace-nowrap shrink-0"
+                >
+                  Open Console
+                </Link>
               </div>
             </div>
           </footer>
