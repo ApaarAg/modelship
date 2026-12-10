@@ -84,9 +84,9 @@ Handle `401` (re-authenticate/refresh), `403` (missing role permission), `404` (
 | **Experiments & Runs** | `GET /v1/experiments`, `GET /v1/experiments/{id}/runs`, `GET /v1/runs/{id}/metrics`, `GET /v1/runs/{id}/artifacts` |
 | **Models Catalog** | `GET /v1/models`, `GET /v1/models/{id}` |
 | **Candidates & Gates** | `GET/POST /v1/candidates`, `GET /v1/candidates/{id}/verification`, `POST /v1/candidates/{id}/evaluate`, `GET /v1/jobs/{job_id}`, `GET /v1/candidates/{id}/gate-report` |
-| **Releases & Promotions** | `GET/POST /v1/releases`, `GET /v1/releases/{id}/receipt`, `POST /v1/releases/{id}/{sign,verify,promotions,revoke}`, `GET /v1/promotions` |
+| **Releases & Promotions** | `GET/POST /v1/releases`, `GET /v1/releases/{id}/receipt`, `POST /v1/releases/{id}/{sign,verify,promotion-requests,promotions,revoke}`, `GET /v1/promotions` |
 | **ONNX Exports & Packages** | `GET/POST /v1/exports`, `GET/POST /v1/packages`, `POST /v1/packages/{id}/verify` |
 | **Deployments & Predictions** | `GET/POST /v1/deployments`, `GET /v1/deployments/active`, `POST /v1/deployments/{id}/stop`, `GET /v1/predictions` |
 | **Monitoring & Alerts** | `GET /v1/monitoring/{status,snapshots,drift,performance,alerts}`, `POST /v1/monitoring/{labels,drift/evaluate,performance/evaluate,alerts/{id}/resolve}` |
-| **Safe Rollbacks** | `GET /v1/rollbacks`, `POST /v1/rollbacks/authorize`, `POST /v1/rollbacks/{id}/execute` |
+| **Safe Rollbacks** | `GET /v1/rollbacks`, `POST /v1/rollbacks/requests`, `POST /v1/rollbacks/authorize`, `POST /v1/rollbacks/{id}/execute` |
 | **Governance & Audit** | `GET /v1/audit-logs`, `POST /v1/auth/users` |

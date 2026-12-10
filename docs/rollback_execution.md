@@ -4,10 +4,11 @@ ModelShip separates **Rollback Authorization** (`POST /v1/rollbacks/authorize`) 
 
 ## End-to-End Rollback Flow
 
-### 1. Authorization (`POST /v1/rollbacks/authorize`, `rollbacks:authorize`)
+### 1. Request & Authorization (`POST /v1/rollbacks/requests` → `POST /v1/rollbacks/authorize`)
 
-- Requires `confirm=True` and non-empty `reason`.
-- Validates optional team separation of duties (`approved_by != requested_by`).
+- `POST /v1/rollbacks/requests` (`rollbacks:request`) records `requested_by` from the authenticated JWT identity.
+- `POST /v1/rollbacks/authorize` (`rollbacks:authorize`, `approver`) requires `confirm=True`, non-empty `reason`, and (in server-configured `team` mode) a valid unconsumed `request_id` created by a different actor (`approved_by != requested_by`). Clients cannot supply `requested_by`, `approved_by`, or override `policy_mode`.
+- PostgreSQL `deployments` (`status='ACTIVE'`) is authoritative for active environment state when checking target compatibility (staling `environments/<env>.json` cannot mislead authorization).
 - Verifies target release exists, is not `CREATED` or `REVOKED`, passes `verify_release_receipt` against active `TrustPolicy`, and matches the model family currently deployed.
 - Writes durable immutable authorization receipt to `.modelship/artifacts/releases/rollbacks/<rollback_id>.json` + `.sha256` AND persists `cp_rollback_records` with `auth_status="APPROVED"` and `execution_status="NOT_EXECUTED"`.
 
@@ -25,11 +26,12 @@ Execution executes strictly through the following safety gates:
    - Re-checks `load_release` (`!= REVOKED`, `!= CREATED`) and executes `verify_release_receipt` under server `TrustPolicy` (request payloads cannot weaken trust policy).
 5. **Deployment Package Verification**:
    - Resolves the requested `package_id` (or latest package matching `(target_release_id, target_environment)`) and runs `verify_deployment_package`.
-6. **Target Runtime Startup & Readiness Confirmation**:
+6. **Target Runtime Startup on Non-Colliding Handoff Port**:
+   - In `local-uvicorn` mode, if `requested_port` matches the currently active runtime port or is already bound, the Control Plane automatically allocates an available ephemeral `handoff_port` so the replacement runtime never fails with address-in-use while the active runtime still serves traffic.
    - Starts the verified target package via `RuntimeController` and waits for readiness (`/health/ready` on live serving runtimes).
-   - **Failure Preservation**: If runtime startup/readiness fails, the currently active deployment remains `ACTIVE` and untouched, `cp_rollback_records` is finalized as `execution_status="FAILED"` with error details, and an audit failure event is persisted.
+   - **Failure Preservation**: If runtime startup/readiness fails, the replacement staging process is cleaned up, the currently active deployment remains running and `ACTIVE` on its original port, `cp_rollback_records` is finalized as `execution_status="FAILED"`, and an audit failure event is persisted.
 7. **Switchover & Finalization**:
-   - Stops previous runtime process cleanly (if running), marks previous deployment `SUPERSEDED`, updates environment active release metadata without mutating immutable release receipts, transitions `cp_rollback_records` to `auth_status="CONSUMED"`, `execution_status="SUCCEEDED"`, and writes a `rollback.execute` audit entry.
+   - Atomically promotes the new verified deployment in PostgreSQL (`uq_deployments_env_active`), reconciles `environments/<env>.json`, stops the previous runtime process only *after* replacement readiness and DB activation succeed (retaining a brief single-process switchover window for clients migrating to `handoff_port` rather than claiming zero-downtime reverse-proxy traffic shifting), transitions `cp_rollback_records` to `auth_status="CONSUMED"`, `execution_status="SUCCEEDED"`, and writes a `rollback.execute` audit entry recording both `requested_port` and `handoff_port`.
 
 ## Recovery Behavior
 

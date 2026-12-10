@@ -26,6 +26,10 @@ ModelShip enforces fine-grained permissions across three built-in roles (`viewer
 | `rollbacks:authorize`, `rollbacks:execute` | No | No | Yes |
 | `audit:read`, `users:manage` | No | No | Yes |
 
-## Separation of Duties (Team Mode)
+## Separation of Duties (Server-Controlled Policy)
 
-Promotion (`POST /v1/releases/{id}/promotions`) and rollback authorization (`POST /v1/rollbacks/authorize`) support `policy_mode: "team"` + `require_distinct_approver: true`, ensuring `approved_by` MUST differ from `requested_by` in addition to requiring `confirm: true` and `approver` RBAC privileges.
+Separation-of-duties policy is configured strictly on the server via `MODELSHIP_CP_AUTHORIZATION_POLICY_MODE` (`team` default, or `solo`) and `MODELSHIP_CP_REQUIRE_DISTINCT_APPROVER` (`true` default). Callers cannot supply `requested_by`, `approved_by`, `policy_mode`, or `require_distinct_approver` in HTTP request payloads (`extra="forbid"` rejects spoofed fields with `422`).
+
+In `team` mode, approvals follow an authenticated two-step single-use request flow:
+1. An authenticated `operator` or `approver` creates a request via `POST /v1/releases/{id}/promotion-requests` or `POST /v1/rollbacks/requests` (server binds `requested_by` to the JWT actor).
+2. An authenticated `approver` confirms via `POST /v1/releases/{id}/promotions` or `POST /v1/rollbacks/authorize` with `request_id` and `confirm: true` (server enforces `approved_by != requested_by` and consumes the request atomically).

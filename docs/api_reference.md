@@ -5,7 +5,7 @@ All Control Plane endpoints live under the standalone FastAPI application (`mode
 - **Standard Pagination Query Params**: `limit` (`1..100`, default `20`), `offset` (`>= 0`), `sort_order` (`asc` | `desc`).
 - **Standard Error Schema**: `{ "request_id": "cpreq_...", "error_code": "...", "message": "..." }` with `X-Request-ID` response header.
 
-## Endpoint Inventory (65 Routes)
+## Endpoint Inventory (67 Routes)
 
 | Endpoint | Method | Request | Response | Permission | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -41,7 +41,8 @@ All Control Plane endpoints live under the standalone FastAPI application (`mode
 | `/v1/releases/{release_id}/verification` | `GET` | — | `ReleaseVerificationResponse` | `releases:read` | Inspect release cryptographic verification against `TrustPolicy` |
 | `/v1/releases/{release_id}/sign` | `POST` | `SignReleaseRequest` | `SignatureEnvelopeResponse` | `releases:sign` (`approver`) | Sign release receipt with server Ed25519 key (private key never exposed) |
 | `/v1/releases/{release_id}/verify` | `POST` | — | `ReleaseVerificationResponse` | `releases:verify` | Verify release receipt & transition `CREATED -> VERIFIED` |
-| `/v1/releases/{release_id}/promotions` | `POST` | `PromoteReleaseRequest` | `PromotionItem` (`201`) | `releases:promote` (`approver`) | Authorize promotion to environment (`staging`/`production`) with SoD |
+| `/v1/releases/{release_id}/promotion-requests` | `POST` | `CreateApprovalRequest` | `ApprovalRequestItem` (`201`) | `releases:request` | Create server-attributed promotion approval request |
+| `/v1/releases/{release_id}/promotions` | `POST` | `PromoteReleaseRequest` | `PromotionItem` (`201`) | `releases:promote` (`approver`) | Authorize promotion to environment (`staging`/`production`) enforcing server SoD |
 | `/v1/releases/{release_id}/revoke` | `POST` | `RevokeReleaseRequest` | `ReleaseItem` | `releases:revoke` (`approver`) | Permanently mark release `REVOKED` blocking deploy/rollback |
 | `/v1/promotions` | `GET` | Filters + pagination | `PaginatedResponse[PromotionItem]` | `releases:read` | List promotion authorizations |
 | `/v1/promotions/{promotion_id}` | `GET` | — | `PromotionItem` | `releases:read` | Inspect single promotion authorization |
@@ -70,7 +71,8 @@ All Control Plane endpoints live under the standalone FastAPI application (`mode
 | `/v1/monitoring/performance/evaluate` | `POST` | `EvaluatePerformanceRequest` | `EvaluatePerformanceResponse` | `monitoring:evaluate` | Evaluate delayed ground-truth metrics and trigger alerts |
 | `/v1/monitoring/alerts/{alert_id}/resolve` | `POST` | `ResolveAlertRequest` | `AlertRecord` | `alerts:resolve` | Resolve an open alert with operator note |
 | `/v1/rollbacks` | `GET` | Filters + pagination | `PaginatedResponse[RollbackItem]` | `rollbacks:read` | List rollback authorizations & execution outcomes |
-| `/v1/rollbacks/authorize` | `POST` | `AuthorizeRollbackRequest` | `RollbackItem` (`201`) | `rollbacks:authorize` (`approver`) | Authorize rollback to verified release (`NOT_EXECUTED`) |
+| `/v1/rollbacks/requests` | `POST` | `CreateApprovalRequest` | `ApprovalRequestItem` (`201`) | `rollbacks:request` | Create server-attributed rollback approval request |
+| `/v1/rollbacks/authorize` | `POST` | `AuthorizeRollbackRequest` | `RollbackItem` (`201`) | `rollbacks:authorize` (`approver`) | Authorize rollback to verified release (`NOT_EXECUTED`) enforcing server SoD |
 | `/v1/rollbacks/{rollback_id}/execute` | `POST` | `ExecuteRollbackRequest` | `RollbackItem` | `rollbacks:execute` (`approver`) | Execute verified single-in-flight safe environment rollback |
 | `/v1/rollbacks/{rollback_id}` | `GET` | — | `RollbackItem` | `rollbacks:read` | Inspect rollback authorization & execution record |
 | `/v1/audit-logs` | `GET` | Filters + pagination | `PaginatedResponse[AuditLogItem]` | `audit:read` (`approver`) | Query tamper-evident Control Plane security & action audit trail |

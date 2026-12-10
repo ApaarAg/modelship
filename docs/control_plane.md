@@ -29,11 +29,11 @@ Lightweight Inference Runtime (uvicorn modelship.serve.app:app, port 8000)
 
 ## Database & Migrations
 
-Control Plane tables are managed through Alembic revision `0003_control_plane_tables` (`migrations/versions/0003_control_plane_tables.py`), building cleanly atop `0001_deployments_and_predictions` and `0002_monitoring_tables`:
+Control Plane tables are managed through Alembic revisions `0003_control_plane_tables` and `0004_control_plane_sod_and_active_deployment` (`migrations/versions/0003_control_plane_tables.py`, `0004_control_plane_sod_and_active_deployment.py`), building cleanly atop `0001_deployments_and_predictions` and `0002_monitoring_tables`:
 
-- Auth & Audit: `cp_users`, `cp_refresh_sessions`, `cp_audit_logs`
+- Auth, Approvals & Audit: `cp_users`, `cp_refresh_sessions`, `cp_approval_requests`, `cp_audit_logs`
 - Catalog & Lifecycle Metadata: `cp_models`, `cp_experiment_runs`, `cp_candidates`, `cp_releases`, `cp_promotions`, `cp_exports`, `cp_deployment_packages`
-- Rollback Execution & Jobs: `cp_rollback_records`, `cp_background_jobs`
+- Active State & Rollback Execution: `deployments` (`uq_deployments_env_active` single active row per environment), `cp_rollback_records` (`uq_cp_rollback_env_in_progress`), `cp_background_jobs`
 
 Run migrations:
 
@@ -67,6 +67,8 @@ docker compose --profile control-plane up -d --build
 | `MODELSHIP_CP_CORS_ORIGINS` | `["http://localhost:5173"]` | Explicit origins only | Wildcards (`*`) rejected with credentials |
 | `MODELSHIP_CP_MAX_REQUEST_BYTES` | `2097152` (2 MiB) | Configurable | Middleware JSON body size cap |
 | `MODELSHIP_CP_JOB_MAX_WORKERS` | `2` | 1–16 | Worker pool for async gate jobs |
+| `MODELSHIP_CP_AUTHORIZATION_POLICY_MODE` | `team` | `team` (or explicit `solo`) | Server-enforced SoD policy (unoverrideable by API clients) |
+| `MODELSHIP_CP_REQUIRE_DISTINCT_APPROVER` | `true` | `true` in `team` mode | Requires `approved_by != requested_by` on promotions & rollbacks |
 
 ## Operational & Durability Limitations
 
