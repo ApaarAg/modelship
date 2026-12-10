@@ -1,0 +1,88 @@
+name: ModelShip CI
+
+on:
+  push:
+    branches: ["main", "feat/*"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: modelship_ci
+          POSTGRES_USER: modelship
+          POSTGRES_PASSWORD: modelship_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U modelship -d modelship_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.6.14"
+
+      - name: Set up Python 3.12 and sync dependencies
+        run: |
+          uv python install 3.12
+          uv sync --python 3.12 --extra dev
+
+      - name: Ruff lint and formatting checks
+        run: |
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+
+      - name: Alembic migrations against PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql+psycopg://modelship:modelship_ci_password@localhost:5432/modelship_ci
+        run: |
+          uv run alembic upgrade head
+          uv run alembic downgrade 0002_monitoring_tables
+          uv run alembic upgrade head
+
+      - name: Run PostgreSQL 16 integration tests
+        env:
+          MODELSHIP_TEST_POSTGRES_URL: postgresql+psycopg://modelship:modelship_ci_password@localhost:5432/modelship_ci
+          MODELSHIP_REQUIRE_POSTGRES: "1"
+        run: |
+          uv run pytest -m postgres -v
+
+      - name: Run full pytest suite
+        env:
+          MODELSHIP_TEST_POSTGRES_URL: postgresql+psycopg://modelship:modelship_ci_password@localhost:5432/modelship_ci
+        run: |
+          uv run pytest -q -m "not postgres"
+
+  isolated-serve-and-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify lightweight serve-only environment isolation
+        run: |
+          python3.12 -m venv /tmp/serve-venv
+          /tmp/serve-venv/bin/pip install --upgrade pip
+          /tmp/serve-venv/bin/pip install -r requirements-serve.txt
+          /tmp/serve-venv/bin/pip install --no-deps .
+          /tmp/serve-venv/bin/python -c "
+          import sys
+          import modelship.serve.app
+          forbidden = ('torch', 'torchvision', 'mlflow', 'scipy', 'jwt', 'modelship.control_plane')
+          leaked = [m for m in forbidden if any(k == m or k.startswith(m + '.') for k in sys.modules)]
+          assert not leaked, f'Forbidden modules imported by serve: {leaked}'
+          "
+
+      - name: Build lightweight serving Docker image
+        run: docker build -f Dockerfile -t modelship-serve:ci .

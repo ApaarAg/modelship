@@ -24,7 +24,11 @@ from modelship.receipts.models import (
     SignatureEnvelope,
     TrustPolicy,
 )
-from modelship.receipts.signing import default_keys_dir, load_trust_policy
+from modelship.receipts.signing import (
+    default_keys_dir,
+    evaluate_key_trust_and_lifecycle,
+    load_trust_policy,
+)
 from modelship.receipts.store import (
     atomic_write_bytes,
     atomic_write_text,
@@ -349,11 +353,6 @@ def _verify_embedded_signature(
         raise DeploymentPackageError("Embedded signature receipt_sha256 mismatch.")
 
     trusted_entry = policy.trusted_keys.get(envelope.key_id)
-    if trusted_entry is not None and trusted_entry.status in ("revoked", "retired"):
-        raise DeploymentPackageError(
-            f"Signing key '{envelope.key_id}' has status '{trusted_entry.status}'."
-        )
-
     pub_pem = trusted_entry.public_key_pem if trusted_entry is not None else None
     if pub_pem is None:
         pub_path = default_keys_dir(keys_dir) / f"{envelope.key_id}.public.pem"
@@ -376,9 +375,18 @@ def _verify_embedded_signature(
     except (InvalidSignature, ValueError) as exc:
         raise DeploymentPackageError("Embedded Ed25519 signature verification failed.") from exc
 
-    if policy.require_signature and (trusted_entry is None or trusted_entry.status != "active"):
+    key_trusted, eff_status, detail_note = evaluate_key_trust_and_lifecycle(
+        envelope=envelope,
+        policy=policy,
+        resolved_pub_pem=pub_pem,
+        keys_dir=keys_dir,
+    )
+    if eff_status == "revoked" or (eff_status == "retired" and not key_trusted):
+        raise DeploymentPackageError(detail_note)
+
+    if policy.require_signature and not key_trusted:
         raise DeploymentPackageError(
-            f"Signature key '{envelope.key_id}' is not active in TrustPolicy."
+            f"Signature key '{envelope.key_id}' is not trusted by TrustPolicy: {detail_note}"
         )
 
 

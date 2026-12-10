@@ -74,6 +74,67 @@ def _pid_record_path(deployment_id: str) -> Path:
     return load_config().work_dir / "run" / f"{deployment_id}.json"
 
 
+def _deployment_log_path(deployment_id: str) -> Path:
+    return load_config().work_dir / "logs" / f"{deployment_id}.log"
+
+
+def _read_log_tail(log_path: Path | None, *, max_bytes: int = 4096, max_chars: int = 1000) -> str:
+    if log_path is None or not log_path.is_file():
+        return ""
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(-max_bytes, os.SEEK_END)
+            return fh.read().decode("utf-8", errors="replace")[-max_chars:]
+    except OSError:
+        return ""
+
+
+def _resolve_compose_service_container_id(compose_path: Path, service: str = "api") -> str | None:
+    res = subprocess.run(
+        ["docker", "compose", "-f", str(compose_path), "ps", "-q", service],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    for line in res.stdout.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _cleanup_compose_deployment(
+    *,
+    compose_path: Path,
+    container_id: str | None = None,
+    service: str = "api",
+) -> None:
+    if container_id:
+        subprocess.run(
+            ["docker", "stop", container_id], capture_output=True, text=True, check=False
+        )
+        subprocess.run(
+            ["docker", "rm", "-f", container_id], capture_output=True, text=True, check=False
+        )
+        return
+    subprocess.run(
+        ["docker", "compose", "-f", str(compose_path), "stop", service],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    subprocess.run(
+        ["docker", "compose", "-f", str(compose_path), "rm", "-f", service],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def _poll_readiness(
     *,
     host: str,
@@ -81,6 +142,7 @@ def _poll_readiness(
     expected_deployment_id: str,
     proc: subprocess.Popen[str] | None,
     timeout_seconds: float,
+    log_path: Path | None = None,
 ) -> dict[str, Any]:
     connect_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     url = f"http://{connect_host}:{port}/health/ready"
@@ -89,11 +151,9 @@ def _poll_readiness(
 
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
-            stderr_tail = ""
-            if proc.stderr is not None:
-                stderr_tail = proc.stderr.read()[-500:]
+            log_tail = _read_log_tail(log_path)
             raise ServingError(
-                f"Serving process exited unexpectedly with code {proc.returncode}: {stderr_tail}",
+                f"Serving process exited unexpectedly with code {proc.returncode}: {log_tail}",
                 details={"returncode": proc.returncode},
             )
         try:
@@ -105,6 +165,12 @@ def _poll_readiness(
                     ):
                         return payload
                     last_error = f"Unexpected readiness response: {payload}"
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read().decode("utf-8", errors="replace")[:500]
+            except Exception:
+                body = str(exc)
+            last_error = f"HTTP {exc.code}: {body}"
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
             last_error = str(exc)
         time.sleep(0.25)
@@ -164,6 +230,8 @@ def deploy_start(
     pkg_digest = hash_file(pkg_dir / "manifest.json")
 
     proc: subprocess.Popen[str] | None = None
+    compose_cleanup_path: Path | None = None
+    compose_container_id: str | None = None
     try:
         adapter.deployments.create_deployment(
             deployment_id=dep_id,
@@ -175,7 +243,22 @@ def deploy_start(
             runtime_backend=manifest.serving_config.runtime_backend,
             runtime_version="pending",
             status="PENDING",
-            deployment_metadata={"package_dir": str(pkg_dir), "mode": mode},
+            deployment_metadata={
+                "package_dir": str(pkg_dir),
+                "mode": mode,
+                "host": host,
+                "port": int(port),
+                "package_id": manifest.package_id,
+                "release_version": manifest.release_version,
+                "model_name": manifest.model_metadata.name,
+                "task": manifest.model_metadata.task,
+                "class_labels": [
+                    label
+                    for label, _ in sorted(manifest.class_to_idx.items(), key=lambda kv: kv[1])
+                ]
+                if manifest.class_to_idx
+                else None,
+            },
         )
         adapter.deployments.mark_deploying(dep_id)
 
@@ -194,28 +277,35 @@ def deploy_start(
             child_env["MODELSHIP_SERVE_KEYS_DIR"] = str(Path(keys_dir).resolve())
 
         if mode == "local-uvicorn":
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "uvicorn",
-                    "modelship.serve.app:app",
-                    "--host",
-                    host,
-                    "--port",
-                    str(port),
-                ],
-                env=child_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+            log_path = _deployment_log_path(dep_id)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_handle = log_path.open("a", encoding="utf-8")
+            try:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "uvicorn",
+                        "modelship.serve.app:app",
+                        "--host",
+                        host,
+                        "--port",
+                        str(port),
+                    ],
+                    env=child_env,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+            finally:
+                log_handle.close()
             _poll_readiness(
                 host=host,
                 port=port,
                 expected_deployment_id=dep_id,
                 proc=proc,
                 timeout_seconds=ready_timeout_seconds,
+                log_path=log_path,
             )
             atomic_write_text(
                 _pid_record_path(dep_id),
@@ -226,6 +316,7 @@ def deploy_start(
                         "pid": proc.pid,
                         "host": host,
                         "port": port,
+                        "log_file": str(log_path.resolve()),
                     },
                     indent=2,
                 ),
@@ -238,6 +329,7 @@ def deploy_start(
                 raise ServingError(f"docker-compose file not found: {compose_path}")
             child_env["MODELSHIP_HOST_PACKAGE_DIR"] = str(pkg_dir)
             child_env["MODELSHIP_SERVE_PORT"] = str(port)
+            compose_cleanup_path = compose_path
             up_res = subprocess.run(
                 ["docker", "compose", "-f", str(compose_path), "up", "-d", "api"],
                 env=child_env,
@@ -245,6 +337,7 @@ def deploy_start(
                 text=True,
                 check=False,
             )
+            compose_container_id = _resolve_compose_service_container_id(compose_path, "api")
             if up_res.returncode != 0:
                 raise ServingError(
                     f"docker compose up failed: {up_res.stderr or up_res.stdout}",
@@ -257,17 +350,15 @@ def deploy_start(
                 proc=None,
                 timeout_seconds=ready_timeout_seconds,
             )
-            atomic_write_text(
-                _pid_record_path(dep_id),
-                json.dumps(
-                    {
-                        "deployment_id": dep_id,
-                        "mode": mode,
-                        "compose_file": str(compose_path.resolve()),
-                    },
-                    indent=2,
-                ),
-            )
+            record_payload: dict[str, Any] = {
+                "deployment_id": dep_id,
+                "mode": mode,
+                "compose_file": str(compose_path.resolve()),
+                "service": "api",
+            }
+            if compose_container_id:
+                record_payload["container_id"] = compose_container_id
+            atomic_write_text(_pid_record_path(dep_id), json.dumps(record_payload, indent=2))
         else:
             raise ServingError(f"Unsupported local deploy mode: {mode!r}")
 
@@ -282,6 +373,12 @@ def deploy_start(
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if compose_cleanup_path is not None:
+            with contextlib.suppress(Exception):
+                _cleanup_compose_deployment(
+                    compose_path=compose_cleanup_path,
+                    container_id=compose_container_id,
+                )
         with contextlib.suppress(Exception):
             adapter.deployments.mark_failed(dep_id, str(exc))
         if isinstance(exc, ModelShipError):
@@ -305,12 +402,12 @@ def stop_local_deployment(deployment_id: str) -> dict[str, Any]:
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGTERM)
     elif mode == "docker-compose":
-        compose_path = info.get("compose_file", "docker-compose.yml")
-        subprocess.run(
-            ["docker", "compose", "-f", str(compose_path), "down"],
-            capture_output=True,
-            text=True,
-            check=False,
+        compose_path = Path(str(info.get("compose_file", "docker-compose.yml")))
+        cid = info.get("container_id")
+        _cleanup_compose_deployment(
+            compose_path=compose_path,
+            container_id=str(cid) if cid else None,
+            service=str(info.get("service", "api")),
         )
     run_file.unlink(missing_ok=True)
     return {"deployment_id": safe_id, "stopped": True, "mode": mode}

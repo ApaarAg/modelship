@@ -231,3 +231,80 @@ def test_create_and_verify_deployment_package_and_tamper_guards(tmp_path: Path) 
             releases_dir=ctx["releases_dir"],
             exports_dir=ctx["exports_dir"],
         )
+
+
+def test_p04c_retired_key_allows_package_and_rollback_while_revoked_key_blocks_untrusted(
+    tmp_path: Path,
+) -> None:
+    """Retired trusted key preserves package verification & rollback; local revoked always fails."""
+    from modelship.receipts.authorization import authorize_rollback
+    from modelship.receipts.signing import set_key_status
+
+    ctx = _setup_promoted_export(tmp_path, environment="staging")
+    pkgs_dir = tmp_path / "packages"
+    pkg_dir, _ = create_deployment_package(
+        ctx["rel"].release_id,
+        environment="staging",
+        package_id="pkg-hist-1",
+        output_dir=pkgs_dir,
+        releases_dir=ctx["releases_dir"],
+        exports_dir=ctx["exports_dir"],
+        keys_dir=ctx["keys_dir"],
+        trust_policy=ctx["trust_policy"],
+    )
+
+    # Retire the signing key AFTER package/release creation
+    trust_path = tmp_path / "trust" / "policy.json"
+    from modelship.receipts.signing import save_trust_policy
+
+    save_trust_policy(ctx["trust_policy"], trust_policy_path=trust_path)
+    retired_policy = set_key_status(
+        "pkg-signer",
+        "retired",
+        keys_dir=ctx["keys_dir"],
+        trust_policy_path=trust_path,
+    ).model_copy(update={"require_signature": True})
+
+    # Deployment package, export, & rollback authorization SUCCEED with retired non-revoked key
+    verified = verify_deployment_package(
+        pkg_dir, keys_dir=ctx["keys_dir"], trust_policy=retired_policy
+    )
+    assert verified.release_id == ctx["rel"].release_id
+
+    # Simulate a second active release on staging so rollback back to ctx["rel"] is eligible
+    env_file = ctx["releases_dir"] / "environments" / "staging.json"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text(
+        json.dumps({"environment": "staging", "active_release_id": "rel-other-dummy"}),
+        encoding="utf-8",
+    )
+    # Create a dummy current release to satisfy model-name compatibility check
+    dummy_dir = ctx["releases_dir"] / "rel-other-dummy"
+    dummy_dir.mkdir(parents=True, exist_ok=True)
+    (dummy_dir / "release.json").write_text(
+        ctx["rel"]
+        .model_copy(update={"release_id": "rel-other-dummy", "release_version": "2.0.0"})
+        .model_dump_json(),
+        encoding="utf-8",
+    )
+    rb = authorize_rollback(
+        ctx["rel"].release_id,
+        target_environment="staging",
+        reason="Historical rollback under retired key",
+        confirm=True,
+        output_dir=ctx["releases_dir"],
+        keys_dir=ctx["keys_dir"],
+        trust_policy=retired_policy,
+    )
+    assert rb.target_release_id == ctx["rel"].release_id
+
+    # Revoking key rejects verification EVEN when require_signature=False and trusted_entry=None
+    set_key_status("pkg-signer", "revoked", keys_dir=ctx["keys_dir"], trust_policy_path=trust_path)
+    from modelship.receipts.models import TrustPolicy
+
+    with pytest.raises(DeploymentPackageError, match="revoked"):
+        verify_deployment_package(
+            pkg_dir,
+            keys_dir=ctx["keys_dir"],
+            trust_policy=TrustPolicy(require_signature=False),
+        )

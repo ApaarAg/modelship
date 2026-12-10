@@ -18,6 +18,7 @@ from sqlalchemy import (
     Text,
     create_engine,
     event,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -40,6 +41,13 @@ class DeploymentORM(Base):
             name="ck_deployments_status",
         ),
         Index("ix_deployments_env_status", "environment", "status"),
+        Index(
+            "uq_deployments_env_active",
+            "environment",
+            unique=True,
+            sqlite_where=text("status = 'ACTIVE'"),
+            postgresql_where=text("status = 'ACTIVE'"),
+        ),
     )
 
     deployment_id: Mapped[str] = mapped_column(String(128), primary_key=True)

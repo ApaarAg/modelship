@@ -63,3 +63,45 @@ def test_verify_release_receipt_detects_tampering_and_missing_files(tmp_path: Pa
     manifest_path.write_text(json.dumps(raw_manifest), encoding="utf-8")
     res_traversal = verify_release_receipt(rec.release_id, output_dir=releases_dir)
     assert res_traversal.status == "INVALID"
+
+
+def test_p04b_release_metadata_and_gate_integrity_tampering_detected(tmp_path: Path) -> None:
+    """Tampering release.json metadata or gate_report/quality_decision fails verification."""
+    from modelship.candidate import verify_candidate
+
+    cand_dir = _make_evaluated_candidate(tmp_path, candidate_id="cand-tamper-04")
+    releases_dir = tmp_path / "releases"
+    rec = create_release(cand_dir, release_version="1.0.0", output_dir=releases_dir)
+
+    # 1. Tampering release.json immutable metadata (model_metadata, size, timestamps)
+    rel_file = releases_dir / rec.release_id / "release.json"
+    orig_rel = rel_file.read_text(encoding="utf-8")
+    bad_rel = json.loads(orig_rel)
+    bad_rel["artifact_size_bytes"] = bad_rel["artifact_size_bytes"] + 1
+    bad_rel["model_metadata"]["name"] = "tampered-model"
+    rel_file.write_text(json.dumps(bad_rel), encoding="utf-8")
+    res_rel_tamper = verify_release_receipt(rec.release_id, output_dir=releases_dir)
+    assert res_rel_tamper.status == "INVALID"
+    rel_file.write_text(orig_rel, encoding="utf-8")
+
+    # 2. Tampering quality_decision.json (or deleting gate_integrity.json) fails both verifiers
+    dec_file = cand_dir / "quality_decision.json"
+    orig_dec = dec_file.read_text(encoding="utf-8")
+    bad_dec = json.loads(orig_dec)
+    bad_dec["summary"] = "tampered-summary"
+    dec_file.write_text(json.dumps(bad_dec), encoding="utf-8")
+    assert verify_candidate(cand_dir, write_report=False).passed is False
+    assert verify_release_receipt(rec.release_id, output_dir=releases_dir).status == "INVALID"
+    dec_file.write_text(orig_dec, encoding="utf-8")
+
+    # Restored -> passes
+    assert verify_candidate(cand_dir, write_report=False).passed is True
+    assert verify_release_receipt(rec.release_id, output_dir=releases_dir).status == "VALID"
+
+    # Deleting gate_integrity.json fails candidate & release verification
+    int_file = cand_dir / "gate_integrity.json"
+    orig_int = int_file.read_text(encoding="utf-8")
+    int_file.unlink()
+    assert verify_candidate(cand_dir, write_report=False).passed is False
+    assert verify_release_receipt(rec.release_id, output_dir=releases_dir).status == "INVALID"
+    int_file.write_text(orig_int, encoding="utf-8")

@@ -109,6 +109,9 @@ class KeyMetadata(BaseModel):
     public_key_sha256: str = Field(min_length=64, max_length=64)
     status: KeyStatus = "active"
     created_at: str = Field(min_length=1)
+    trusted_at: str | None = None
+    retired_at: str | None = None
+    revoked_at: str | None = None
     note: str | None = None
 
 
@@ -121,7 +124,7 @@ class TrustPolicy(BaseModel):
     require_signature: bool = False
     trusted_keys: dict[str, KeyMetadata] = Field(default_factory=dict)
     require_attestation: bool = False
-    allow_cached_attestation: bool = True
+    allow_cached_attestation: bool = False
     attestation_repo: str | None = None
     attestation_owner: str | None = None
     attestation_workflow: str | None = None

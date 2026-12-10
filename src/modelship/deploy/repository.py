@@ -3,13 +3,14 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import inspect, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from modelship.deploy.db import DeploymentORM, PredictionORM, create_db_engine
 from modelship.deploy.models import DeploymentManifest, DeploymentRecord, PredictionRecord
-from modelship.exceptions import PersistenceError
+from modelship.exceptions import ConflictError, PersistenceError
+from modelship.monitor.db import PredictionOutcomeORM
 
 
 def _to_utc_iso(dt: datetime | None) -> str | None:
@@ -84,6 +85,11 @@ class DeploymentRepository:
                     existing.runtime_backend = runtime_backend
                     existing.runtime_version = runtime_version
                     existing.package_digest_sha256 = package_digest_sha256
+                    if deployment_metadata:
+                        existing.deployment_metadata = {
+                            **(existing.deployment_metadata or {}),
+                            **deployment_metadata,
+                        }
                     session.flush()
                     return _row_to_deployment(existing)
 
@@ -136,19 +142,23 @@ class DeploymentRepository:
                 if row is None:
                     raise PersistenceError(f"Deployment not found: {deployment_id}")
 
-                prev_rows = session.scalars(
-                    select(DeploymentORM).where(
-                        DeploymentORM.environment == row.environment,
-                        DeploymentORM.status == "ACTIVE",
-                        DeploymentORM.deployment_id != deployment_id,
-                    )
-                ).all()
+                stmt = select(DeploymentORM).where(
+                    DeploymentORM.environment == row.environment,
+                    DeploymentORM.status == "ACTIVE",
+                    DeploymentORM.deployment_id != deployment_id,
+                )
+                bind = session.get_bind()
+                if bind is not None and bind.dialect.name != "sqlite":
+                    stmt = stmt.with_for_update()
+                prev_rows = session.scalars(stmt).all()
                 prev_id: str | None = None
                 for prev in prev_rows:
                     prev.status = "SUPERSEDED"
                     if prev.completed_at is None:
                         prev.completed_at = now
                     prev_id = prev.deployment_id
+                # Flush SUPERSEDED before setting ACTIVE so partial unique index never trips.
+                session.flush()
 
                 row.previous_deployment_id = prev_id or row.previous_deployment_id
                 row.status = "ACTIVE"
@@ -158,6 +168,11 @@ class DeploymentRepository:
                 return _row_to_deployment(row)
         except PersistenceError:
             raise
+        except IntegrityError as exc:
+            raise ConflictError(
+                f"Concurrent activation conflict for deployment '{deployment_id}'.",
+                details={"deployment_id": deployment_id},
+            ) from exc
         except SQLAlchemyError as exc:
             raise PersistenceError(
                 f"Failed activating deployment '{deployment_id}': {type(exc).__name__}"
@@ -225,6 +240,13 @@ class PredictionRepository:
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
+        self._has_outcomes_table: bool | None = None
+
+    def _outcomes_table_ready(self, session: Session) -> bool:
+        if self._has_outcomes_table is None:
+            bind = session.get_bind()
+            self._has_outcomes_table = inspect(bind).has_table("prediction_outcomes")
+        return self._has_outcomes_table
 
     def record_prediction(
         self,
@@ -240,6 +262,7 @@ class PredictionRepository:
         status: str,
         batch_size: int,
         error_category: str | None = None,
+        predicted_outcomes: list[Any] | None = None,
     ) -> PredictionRecord:
         try:
             with self._session_factory() as session, session.begin():
@@ -257,6 +280,35 @@ class PredictionRepository:
                     error_category=error_category,
                 )
                 session.add(row)
+                if predicted_outcomes and self._outcomes_table_ready(session):
+                    for item in predicted_outcomes:
+                        sample_idx = (
+                            item.sample_index
+                            if hasattr(item, "sample_index")
+                            else int(item["sample_index"])
+                        )
+                        task = item.task if hasattr(item, "task") else str(item["task"])
+                        pred_val = (
+                            item.predicted_value
+                            if hasattr(item, "predicted_value")
+                            else item["predicted_value"]
+                        )
+                        conf = (
+                            item.confidence
+                            if hasattr(item, "confidence")
+                            else item.get("confidence")
+                        )
+                        session.add(
+                            PredictionOutcomeORM(
+                                prediction_id=prediction_id,
+                                sample_index=sample_idx,
+                                deployment_id=deployment_id,
+                                task=task,
+                                predicted_value=pred_val,
+                                confidence=conf,
+                                recorded_at=completed_at,
+                            )
+                        )
                 session.flush()
                 return _row_to_prediction(row)
         except SQLAlchemyError as exc:
@@ -327,6 +379,13 @@ class SQLAlchemyPersistenceAdapter:
                 "package_id": manifest.package_id,
                 "release_version": manifest.release_version,
                 "model_name": manifest.model_metadata.name,
+                "task": manifest.model_metadata.task,
+                "class_labels": [
+                    label
+                    for label, _ in sorted(manifest.class_to_idx.items(), key=lambda kv: kv[1])
+                ]
+                if manifest.class_to_idx
+                else None,
             },
         )
 
@@ -350,6 +409,7 @@ class SQLAlchemyPersistenceAdapter:
         status: str,
         batch_size: int,
         error_category: str | None = None,
+        predicted_outcomes: list[Any] | None = None,
     ) -> None:
         self.predictions.record_prediction(
             prediction_id=prediction_id,
@@ -363,6 +423,7 @@ class SQLAlchemyPersistenceAdapter:
             status=status,
             batch_size=batch_size,
             error_category=error_category,
+            predicted_outcomes=predicted_outcomes,
         )
 
     def close(self) -> None:

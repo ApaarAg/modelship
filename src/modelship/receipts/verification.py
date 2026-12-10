@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from modelship.candidate.manifest import load_manifest
-from modelship.candidate.models import GateReport
+from modelship.candidate.models import GateIntegrityRecord, GateReport, QualityDecision
 from modelship.exceptions import ModelShipError
 from modelship.hashing import hash_file
 from modelship.receipts.lifecycle import _validate_identifier, compute_receipt_sha256
@@ -175,12 +175,31 @@ def verify_release_receipt(
                 mismatches.append("candidate_manifest_sha256")
             if record.artifact_sha256 != receipt.artifact_sha256:
                 mismatches.append("artifact_sha256")
+            if record.artifact_size_bytes != receipt.artifact_size_bytes:
+                mismatches.append("artifact_size_bytes")
             if record.gate_report_sha256 != receipt.gate_report_sha256:
                 mismatches.append("gate_report_sha256")
+            if record.gate_decision != receipt.gate_decision:
+                mismatches.append("gate_decision")
             if record.preprocess_spec_sha256 != receipt.preprocess_spec_sha256:
                 mismatches.append("preprocess_spec_sha256")
+            if record.run_id != receipt.run_id:
+                mismatches.append("run_id")
+            if record.created_at != receipt.created_at:
+                mismatches.append("created_at")
+            if record.model_metadata.model_dump(mode="python") != receipt.model_metadata.model_dump(
+                mode="python"
+            ):
+                mismatches.append("model_metadata")
             if record.receipt_sha256 != actual_receipt_sha:
                 mismatches.append("receipt_sha256")
+            try:
+                created_dt = datetime.fromisoformat(record.created_at)
+                updated_dt = datetime.fromisoformat(record.updated_at)
+                if updated_dt < created_dt:
+                    mismatches.append("updated_at<created_at")
+            except ValueError:
+                mismatches.append("timestamps")
 
             if mismatches:
                 checks.append(
@@ -482,28 +501,81 @@ def _verify_candidate_evidence(
                         message="gate_report.json SHA-256 mismatch against receipt.",
                     )
                 )
-            elif gate_report.decision != "PASS":
+            elif (
+                gate_report.decision != "PASS"
+                or gate_report.candidate_id != receipt.candidate_id
+                or gate_report.candidate_manifest_sha256 != receipt.candidate_manifest_sha256
+                or gate_report.checkpoint_sha256 != receipt.artifact_sha256
+                or gate_report.gate_manifest_sha256 != receipt.gate_manifest_sha256
+            ):
                 checks.append(
                     VerificationDetail(
                         check_id="gate_report_evidence",
                         status="INVALID",
-                        expected="PASS",
-                        actual=gate_report.decision,
-                        message=(
-                            f"Referenced gate report decision is {gate_report.decision}, not PASS."
-                        ),
+                        expected=f"PASS for {receipt.candidate_id}",
+                        actual=f"{gate_report.decision} ({gate_report.candidate_id})",
+                        message="gate_report.json decision or bindings disagree with receipt.",
                     )
                 )
             else:
-                checks.append(
-                    VerificationDetail(
-                        check_id="gate_report_evidence",
-                        status="VALID",
-                        expected=receipt.gate_report_sha256,
-                        actual=actual_gate_sha,
-                        message="gate_report.json digest and PASS decision match receipt.",
+                dec_path = safe_resolve_under(cand_root, "quality_decision.json")
+                int_path = safe_resolve_under(cand_root, "gate_integrity.json")
+                if not dec_path.is_file() or not int_path.is_file():
+                    checks.append(
+                        VerificationDetail(
+                            check_id="gate_report_evidence",
+                            status="INVALID",
+                            expected="quality_decision.json and gate_integrity.json",
+                            actual="missing",
+                            message="quality_decision.json or gate_integrity.json is missing.",
+                        )
                     )
-                )
+                else:
+                    qual_dec = QualityDecision.model_validate_json(dec_path.read_text("utf-8"))
+                    gate_int = GateIntegrityRecord.model_validate_json(int_path.read_text("utf-8"))
+                    exp_int = GateIntegrityRecord.compute_digest(
+                        schema_version=gate_int.schema_version,
+                        candidate_id=gate_int.candidate_id,
+                        candidate_manifest_sha256=gate_int.candidate_manifest_sha256,
+                        checkpoint_sha256=gate_int.checkpoint_sha256,
+                        gate_manifest_sha256=gate_int.gate_manifest_sha256,
+                        gate_report_sha256=gate_int.gate_report_sha256,
+                        quality_decision_sha256=gate_int.quality_decision_sha256,
+                    )
+                    if (
+                        gate_int.integrity_sha256 != exp_int
+                        or gate_int.gate_report_sha256 != actual_gate_sha
+                        or gate_int.quality_decision_sha256 != hash_file(dec_path)
+                        or gate_int.candidate_manifest_sha256 != receipt.candidate_manifest_sha256
+                        or gate_int.gate_manifest_sha256 != receipt.gate_manifest_sha256
+                        or qual_dec.decision != "PASS"
+                        or qual_dec.gate_decision != "PASS"
+                        or qual_dec.checkpoint_sha256 != receipt.artifact_sha256
+                        or qual_dec.gate_manifest_sha256 != receipt.gate_manifest_sha256
+                    ):
+                        checks.append(
+                            VerificationDetail(
+                                check_id="gate_report_evidence",
+                                status="INVALID",
+                                expected=gate_int.integrity_sha256,
+                                actual=exp_int,
+                                message=(
+                                    "quality_decision.json or gate_integrity.json failed integrity."
+                                ),
+                            )
+                        )
+                    else:
+                        checks.append(
+                            VerificationDetail(
+                                check_id="gate_report_evidence",
+                                status="VALID",
+                                expected=receipt.gate_report_sha256,
+                                actual=actual_gate_sha,
+                                message=(
+                                    "gate_report, quality_decision, and integrity match receipt."
+                                ),
+                            )
+                        )
     except (OSError, ValueError, ModelShipError) as exc:
         checks.append(
             VerificationDetail(

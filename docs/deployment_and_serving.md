@@ -86,15 +86,15 @@ A deployment package contains only verified inference files (never checkpoints, 
 | `GET /v1/model` | Safe contract metadata (name, version, release/export IDs, I/O specs) | HTTP `503` if runtime not ready |
 | `POST /v1/predict` | Validated batch tensor/image inference + optional DB telemetry | HTTP `413` oversized, `422` invalid shape/NaN/batch, `503` fail-closed DB/runtime unavailable |
 
-Startup loads and verifies the package once inside FastAPI's `lifespan` manager. Raw stack traces and full tensor payloads are never returned or logged by default, and ASGI middleware enforces `MODELSHIP_SERVE_MAX_REQUEST_BYTES` and assigns `X-Request-ID`.
+Startup loads and verifies the package once inside FastAPI's `lifespan` manager. Raw stack traces and full tensor payloads are never returned or logged by default. ASGI middleware enforces `min(MODELSHIP_SERVE_MAX_REQUEST_BYTES, package.serving_config.max_request_bytes)` per request and assigns `X-Request-ID`. Image preprocessing keeps Pillow decompression-bomb protection active (`DecompressionBombError`/`DecompressionBombWarning` -> HTTP `422`), checks decoded pixel dimensions against `MODELSHIP_SERVE_MAX_IMAGE_PIXELS` (`25_000_000` default) before pixel conversion, and caps cumulative pixels per batch to prevent decompression-bomb DoS.
 
 ---
 
 ## 8. PostgreSQL Schema, Migrations & Persistence Modes
 
-Tables managed explicitly via Alembic (`alembic.ini`, `migrations/versions/0001_deployments_and_predictions.py`):
+Tables managed explicitly via Alembic (`alembic.ini`, `migrations/versions/0001_deployments_and_predictions.py`, and partial unique index `uq_deployments_env_active` in `0004_control_plane_sod_and_active_deployment.py`):
 
-- **`deployments`**: PK `deployment_id`, indexed `release_id`, `promotion_id`, `environment`, `status` (`CHECK` in `PENDING | DEPLOYING | ACTIVE | FAILED | SUPERSEDED`), `previous_deployment_id` (self-FK), `package_digest_sha256`, `runtime_backend`, `runtime_version`, timestamps, `failure_reason`, `deployment_metadata` (`JSONB`). Activating a deployment marks prior `ACTIVE` rows in the same environment `SUPERSEDED` inside one transaction.
+- **`deployments`**: PK `deployment_id`, indexed `release_id`, `promotion_id`, `environment`, `status` (`CHECK` in `PENDING | DEPLOYING | ACTIVE | FAILED | SUPERSEDED`), `previous_deployment_id` (self-FK), `package_digest_sha256`, `runtime_backend`, `runtime_version`, timestamps, `failure_reason`, `deployment_metadata` (`JSONB`). PostgreSQL is authoritative for Control Plane-managed active deployment state; partial unique index `uq_deployments_env_active` guarantees at most one `ACTIVE` deployment per environment while prior `ACTIVE` rows transition to `SUPERSEDED` inside the same transaction (legacy `environments/<env>.json` files are reconciled from DB state).
 - **`predictions`**: PK `prediction_id`, FK `deployment_id -> deployments.deployment_id` (`ON DELETE RESTRICT`), `release_id`, `model_version`, `request_id`, timestamps, `latency_ms >= 0`, `status` (`SUCCESS | ERROR`), `batch_size >= 1`, `error_category`. Raw inputs/outputs are omitted.
 
 **Database Failure Modes (`MODELSHIP_SERVE_PERSISTENCE_MODE`):**
@@ -116,7 +116,8 @@ Tables managed explicitly via Alembic (`alembic.ini`, `migrations/versions/0001_
 - `MODELSHIP_SERVE_DATABASE_URL`: PostgreSQL SQLAlchemy URL (`postgresql+psycopg://user:pw@host:5432/db`).
 - `MODELSHIP_SERVE_PERSISTENCE_MODE`: `serve_unrecorded` (default) or `fail_closed`.
 - `MODELSHIP_SERVE_REQUIRE_DATABASE_READY`: Whether `/health/ready` requires DB connectivity (`false` default).
-- `MODELSHIP_SERVE_MAX_REQUEST_BYTES` / `MODELSHIP_SERVE_MAX_BATCH_SIZE`: Payload limits (`5242880` bytes / `32` samples default).
+- `MODELSHIP_SERVE_MAX_REQUEST_BYTES` / `MODELSHIP_SERVE_MAX_BATCH_SIZE` / `MODELSHIP_SERVE_MAX_IMAGE_PIXELS`: Payload and image limits (`5242880` bytes default ceiling bounded by `package.serving_config.max_request_bytes`, `32` samples, `25000000` max image pixels).
+- **Local Subprocess Logs & Scoped Compose Lifecycle**: `local-uvicorn` redirects child `stdout`/`stderr` to `<work_dir>/logs/<deployment_id>.log` (preventing unread pipe deadlocks on sustained logging). `docker-compose` deployment failure cleanup and `stop_local_deployment` scope strictly to the deployment's `api` service/container (`docker compose stop api` / `rm -f api`), leaving PostgreSQL, Prometheus, Grafana, and unrelated services running.
 - `MODELSHIP_SERVE_REQUIRE_SIGNATURE` / `MODELSHIP_SERVE_TRUST_POLICY_PATH` / `MODELSHIP_SERVE_KEYS_DIR`: Optional Ed25519 verification policy for packages.
 
 ```powershell
@@ -164,4 +165,4 @@ Observed results:
 
 - **Supported model export types:** Built-in `SUPPORTED_ARCHITECTURES` reconstruct safely without pickle; arbitrary user `nn.Module` architectures require an explicit Python `model` or `model_adapter` callback (unsupported in purely declarative CLI without custom code registration) and must trace cleanly via `torch.onnx.export`.
 - **Single-file ONNX limit (`external_data=False`):** Weights must fit within Protobuf's single-file limit (< 2 GB); very large multi-gigabyte LLMs would require external data sharding support in a future milestone.
-- **CPU serving & solo local DB:** Serving targets CPU ONNX Runtime inference cleanly (`ServingPackageConfig`); GPU serving, autoscaling, canary rollouts, and Prometheus/Grafana monitoring belong to later milestones.
+- **CPU serving & solo local DB:** Serving targets CPU ONNX Runtime inference cleanly (`ServingPackageConfig`). Production metrics (`/metrics`), statistical drift detection, delayed ground-truth labeling, deduplicated alerts, and optional Prometheus/Grafana dashboards are documented in [Monitoring & Observability](monitoring_and_observability.md); canary rollouts and automated rollback execution belong to later milestones.

@@ -13,7 +13,11 @@ from modelship.deploy.models import DeploymentManifest
 from modelship.deploy.package import verify_deployment_package
 from modelship.exceptions import InferenceRuntimeError, ModelShipError, ServingError
 from modelship.receipts.models import TrustPolicy
-from modelship.serve.preprocess import InputPreprocessor, build_preprocessor
+from modelship.serve.preprocess import (
+    DEFAULT_MAX_IMAGE_PIXELS,
+    InputPreprocessor,
+    build_preprocessor,
+)
 
 _ORT_DTYPE_COMPAT: dict[str, set[str]] = {
     "float32": {"tensor(float)"},
@@ -85,6 +89,7 @@ class ONNXRuntimeInferenceRuntime:
         *,
         keys_dir: Path | str | None = None,
         trust_policy: TrustPolicy | None = None,
+        max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
     ) -> DeploymentManifest:
         """Independently verify ``package_path`` and initialize ONNX Runtime CPU session."""
         with self._lock:
@@ -99,7 +104,11 @@ class ONNXRuntimeInferenceRuntime:
                 pp_spec = PreprocessSpec.from_json(
                     (pkg_root / manifest.preprocess_relative_path).read_bytes()
                 )
-                preprocessor = build_preprocessor(pp_spec, manifest.model_metadata.io_spec)
+                preprocessor = build_preprocessor(
+                    pp_spec,
+                    manifest.model_metadata.io_spec,
+                    max_image_pixels=max_image_pixels,
+                )
 
                 sess_opts = ort.SessionOptions()
                 cfg = manifest.serving_config
@@ -164,8 +173,10 @@ class ONNXRuntimeInferenceRuntime:
                     f"runtime={node.shape}."
                 )
 
-    def predict(self, inputs: dict[str, Any]) -> dict[str, np.ndarray]:
-        """Run validated synchronous CPU inference for one batch of inputs."""
+    def predict_with_prepared(
+        self, inputs: dict[str, Any]
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """Validate inputs, run CPU inference, and return ``(prepared_inputs, outputs)``."""
         with self._lock:
             session = self._session
             manifest = self._manifest
@@ -197,6 +208,11 @@ class ONNXRuntimeInferenceRuntime:
                     f"Model produced non-finite output values for {spec.name!r}."
                 )
             results[spec.name] = np_arr
+        return prepared, results
+
+    def predict(self, inputs: dict[str, Any]) -> dict[str, np.ndarray]:
+        """Run validated synchronous CPU inference for one batch of inputs."""
+        _, results = self.predict_with_prepared(inputs)
         return results
 
     def health(self) -> RuntimeHealth:

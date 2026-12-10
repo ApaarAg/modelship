@@ -57,11 +57,46 @@ def _normalize_repo_slug(repo_value: str) -> str:
     return cleaned.strip("/").lower()
 
 
-def _workflow_matches(expected: str, actual_ref: str) -> bool:
+def _workflow_matches(
+    expected: str,
+    actual_ref: str,
+    *,
+    expected_repository: str | None = None,
+    expected_owner: str | None = None,
+) -> bool:
     exp = expected.strip().lstrip("/").lower()
     raw = actual_ref.strip().lower()
-    ref_no_tag = raw.split("@", 1)[0]
-    return ref_no_tag == exp or ref_no_tag.endswith(f"/{exp}")
+    ref_no_tag = raw.split("@", 1)[0].strip("/")
+    if not exp or not ref_no_tag:
+        return False
+
+    norm_repo = _normalize_repo_slug(expected_repository) if expected_repository else None
+    norm_owner = expected_owner.strip().lower() if expected_owner else None
+
+    if "/.github/workflows/" in exp:
+        return ref_no_tag == exp
+
+    if exp.startswith(".github/workflows/"):
+        if ref_no_tag.startswith(".github/workflows/"):
+            return ref_no_tag == exp
+        if norm_repo:
+            return ref_no_tag == f"{norm_repo}/{exp}"
+        parts = ref_no_tag.split("/")
+        if len(parts) < 4 or "/".join(parts[2:]) != exp:
+            return False
+        if norm_owner:
+            return parts[0] == norm_owner
+        return True
+
+    # Short workflow filename or relative name must resolve strictly inside /.github/workflows/<exp>
+    if "/.github/workflows/" not in ref_no_tag:
+        return False
+    repo_part, wf_part = ref_no_tag.split("/.github/workflows/", 1)
+    if wf_part != exp:
+        return False
+    if norm_repo and _normalize_repo_slug(repo_part) != norm_repo:
+        return False
+    return not (norm_owner and _normalize_repo_slug(repo_part).split("/", 1)[0] != norm_owner)
 
 
 def _parse_gh_attestation_json(
@@ -120,7 +155,13 @@ def _parse_gh_attestation_json(
                 )
 
         if policy.expected_workflow and (
-            not cert_workflow or not _workflow_matches(policy.expected_workflow, str(cert_workflow))
+            not cert_workflow
+            or not _workflow_matches(
+                policy.expected_workflow,
+                str(cert_workflow),
+                expected_repository=policy.expected_repository,
+                expected_owner=policy.expected_owner,
+            )
         ):
             return (
                 False,
@@ -347,19 +388,16 @@ def check_attestation_for_verification(
             "INVALID",
         )
 
-    if not policy_obj.allow_cached_attestation:
-        bundle = Path(evidence.bundle_path) if evidence.bundle_path else None
-        if bundle is None or not bundle.is_file():
+    if evidence.bundle_path:
+        bundle = Path(evidence.bundle_path)
+        if not bundle.is_file():
             return (
                 VerificationDetail(
                     check_id="external_attestation",
                     status="INVALID",
-                    expected="live provider or offline Sigstore bundle",
-                    actual="cached attestation.json only",
-                    message=(
-                        "TrustPolicy disallows trusting cached attestation.json without live "
-                        "AttestationProvider verification or an attached Sigstore bundle."
-                    ),
+                    expected="existing offline Sigstore bundle",
+                    actual=str(bundle),
+                    message="Referenced attestation Sigstore bundle file does not exist.",
                 ),
                 "INVALID",
             )
@@ -379,14 +417,29 @@ def check_attestation_for_verification(
             live_ev.status,
         )
 
-    if evidence.subject_sha256 not in (receipt_sha256, artifact_sha256):
+    if policy_obj.require_attestation or not policy_obj.allow_cached_attestation:
+        return (
+            VerificationDetail(
+                check_id="external_attestation",
+                status="INVALID",
+                expected="live provider or verified offline Sigstore bundle",
+                actual="unverified cached attestation.json",
+                message=(
+                    "Unverified local attestation.json cannot satisfy strict attestation "
+                    "requirements without an AttestationProvider or signed bundle."
+                ),
+            ),
+            "INVALID",
+        )
+
+    if evidence.subject_sha256.lower() != receipt_sha256.lower():
         return (
             VerificationDetail(
                 check_id="external_attestation",
                 status="INVALID",
                 expected=receipt_sha256,
                 actual=evidence.subject_sha256,
-                message="Attestation subject_sha256 does not match receipt or artifact digest.",
+                message="Attestation subject_sha256 does not match receipt digest.",
             ),
             "INVALID",
         )
@@ -407,9 +460,32 @@ def check_attestation_for_verification(
             "INVALID",
         )
 
+    if policy_obj.attestation_owner:
+        ev_owner = (
+            _normalize_repo_slug(evidence.repository).split("/", 1)[0]
+            if evidence.repository and "/" in _normalize_repo_slug(evidence.repository)
+            else ""
+        )
+        if not ev_owner or ev_owner != policy_obj.attestation_owner.strip().lower():
+            return (
+                VerificationDetail(
+                    check_id="external_attestation",
+                    status="INVALID",
+                    expected=policy_obj.attestation_owner,
+                    actual=ev_owner or None,
+                    message="Attestation owner does not match TrustPolicy.",
+                ),
+                "INVALID",
+            )
+
     if policy_obj.attestation_workflow and (
         not evidence.workflow
-        or not _workflow_matches(policy_obj.attestation_workflow, evidence.workflow)
+        or not _workflow_matches(
+            policy_obj.attestation_workflow,
+            evidence.workflow,
+            expected_repository=policy_obj.attestation_repo,
+            expected_owner=policy_obj.attestation_owner,
+        )
     ):
         return (
             VerificationDetail(
