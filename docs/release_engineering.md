@@ -88,7 +88,7 @@ Verification explicitly separates **cryptographic validity** from **operational 
 | `signature_valid` | Does `signature.json` mathematically verify under the referenced public key? | `bool \| None` |
 | `signature_trusted` | Is that `key_id` registered, `status == "active"`, and byte-matching in `TrustPolicy`? | `bool \| None` |
 
-A signature produced by a valid but untrusted local key yields `signature_valid=True, signature_trusted=False` and is **rejected (`INVALID`)** when `TrustPolicy.require_signature=True`. Both `revoked` and `retired` keys are rejected even if `require_signature=False`, and `sign_receipt` refuses to sign with a `revoked` or `retired` key.
+A signature produced by a valid but untrusted local key yields `signature_valid=True, signature_trusted=False` and is **rejected (`INVALID`)** when `TrustPolicy.require_signature=True`. Key lifecycle statuses have distinct semantics: **`revoked` keys** are always rejected (even when `require_signature=False`) and cannot sign or verify; **`retired` keys** are blocked from signing new releases (`sign_receipt` rejects retired keys) and cannot be un-retired after revocation, while remaining valid for verifying historical signatures created at or before `retired_at` (`signature_trusted=True`) so historical releases and rollbacks remain verifiable. All release, candidate (`gate_integrity.json`), and `release.json` metadata fields are cross-checked against canonical receipts so unsigned metadata edits fail verification.
 
 ---
 
@@ -120,7 +120,7 @@ Local signing demonstrates receipt authenticity on one workstation, **not** buil
 
 - **`GitHubCLIAttestationProvider`**: Invokes `gh attestation verify` cleanly via `subprocess.run` (Windows-safe list args, no shell interpolation), supporting `--repo`, `--owner`, `--signer-workflow`, and `--bundle` for offline bundle verification, and enforcing normalized repository/owner/workflow identity checks on parsed certificates.
 - Missing `gh` CLI or unauthenticated/offline environments return `INCOMPLETE` when optional and fail closed (`INVALID`) when `require_attestation=True`.
-- Pass `--verify-attestation --require-attestation` (or `TrustPolicy(require_attestation=True, allow_cached_attestation=False)`) in production/CI to force live `gh attestation verify` / Sigstore bundle verification rather than trusting a local cached `attestation.json` summary.
+- `TrustPolicy(require_attestation=True)` defaults `allow_cached_attestation=False`. Unverified local `attestation.json` files never satisfy strict attestation verification (`INVALID`); verification enforces exact `attestation_owner`, `attestation_repo`, strict `attestation_workflow` matching, and `receipt_sha256` binding against a live `gh attestation verify` check or signed offline Sigstore bundle.
 
 ---
 
@@ -151,7 +151,7 @@ All state mutations use `exclusive_file_lock` (`msvcrt.locking` on Windows, `fcn
 ### Honest Solo-Developer Mode vs. Team Policy Hooks
 
 - **Solo Mode (`AuthorizationPolicy(mode="solo")`)**: Records `requested_by`, `approved_by`, and `executed_by`, explicitly setting `solo_mode=True` and `separation_of_duties_enforced=False`. It provides auditability and accidental-action confirmation, **not** multi-person separation of duties.
-- **Team Hook (`AuthorizationPolicy(mode="team", require_distinct_approver=True)`)**: Already enforced in the authorization engine so distinct `requested_by` and `approved_by` identities are required once team workflows are enabled.
+- **Team Mode (`AuthorizationPolicy(mode="team", require_distinct_approver=True)`)**: Default policy in Control Plane (`MODELSHIP_CP_AUTHORIZATION_POLICY_MODE=team`), enforced server-side from JWT identities so `approved_by` must differ from `requested_by` and cannot be overridden by client payloads.
 
 ---
 

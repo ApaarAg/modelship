@@ -4,7 +4,7 @@
 
 - **Dataset:** Oxford-IIIT Pet Dataset (37 cat and dog breeds)
 - **Official Homepage:** https://www.robots.ox.ac.uk/~vgg/data/pets/
-- **Official Archives (pinned in [src/modelship/data/sources.py](../src/modelship/data/sources.py)):**
+- **Official Archives (pinned in [src/modelship/data/sources.py](../backend/src/modelship/data/sources.py)):**
   - `images.tar.gz`: `https://www.robots.ox.ac.uk/~vgg/data/pets/data/images.tar.gz`
     - Size: `791,918,971` bytes
     - Verified SHA-256: `67195c5e1c01f1ab5f9b6a5d22b8c27a580d896ece458917e61d459337fa318d`
