@@ -46,7 +46,12 @@ export interface ActivityNotice {
 
 interface ConsoleEnvironmentValue {
   config: ApiRuntimeConfig;
-  updateConfig: (next: { baseUrl: string; openApiPath?: string; healthPath?: string }) => void;
+  updateConfig: (next: {
+    baseUrl: string;
+    inferenceBaseUrl?: string;
+    openApiPath?: string;
+    healthPath?: string;
+  }) => void;
   resetConfig: () => void;
   openApiDoc: OpenApiDocument | null;
   openApiError: Error | null;
@@ -126,10 +131,49 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
     staleTime: 60_000,
   });
 
-  const capabilities = useMemo(
-    () => discoverCapabilities(specQuery.data ?? null),
-    [specQuery.data],
-  );
+  const inferenceHealthQuery = useQuery<boolean>({
+    queryKey: ["console", "inference-health", config.inferenceBaseUrl],
+    queryFn: async ({ signal }) => {
+      if (!config.inferenceBaseUrl) return false;
+      try {
+        const resp = await fetch(`${config.inferenceBaseUrl}/health/ready`, {
+          method: "GET",
+          signal,
+        });
+        if (!resp.ok) return false;
+        const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+        return Boolean(body?.ready === true || body?.status === "ready");
+      } catch {
+        return false;
+      }
+    },
+    enabled: Boolean(config.inferenceBaseUrl),
+    refetchInterval: config.inferenceBaseUrl ? 30_000 : false,
+    retry: false,
+  });
+
+  const capabilities = useMemo(() => {
+    const base = discoverCapabilities(specQuery.data ?? null);
+    if (base.sections.playground.supported || !config.inferenceBaseUrl) {
+      return base;
+    }
+    const playgroundStatus =
+      inferenceHealthQuery.data === true
+        ? { supported: true }
+        : {
+            supported: false,
+            reason: inferenceHealthQuery.isFetching
+              ? "Probing configured Inference Serving API..."
+              : `Inference Serving API at ${config.inferenceBaseUrl} is unreachable or not ready.`,
+          };
+    return {
+      ...base,
+      sections: {
+        ...base.sections,
+        playground: playgroundStatus,
+      },
+    };
+  }, [specQuery.data, config.inferenceBaseUrl, inferenceHealthQuery.data, inferenceHealthQuery.isFetching]);
 
   const effectiveHealthPath = capabilities.health?.path ?? config.healthPath;
 
@@ -219,7 +263,12 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
   }, [config.baseUrl, hasSession, currentGen, meOp, capabilities.auth.refresh?.path, pushNotice]);
 
   const updateConfig = useCallback(
-    (next: { baseUrl: string; openApiPath?: string; healthPath?: string }) => {
+    (next: {
+      baseUrl: string;
+      inferenceBaseUrl?: string;
+      openApiPath?: string;
+      healthPath?: string;
+    }) => {
       const updated = saveApiConfig(next);
       const baseUrlChanged = updated.baseUrl !== config.baseUrl;
       setConfig(updated);
@@ -414,8 +463,11 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
   }, [specQuery]);
 
   const refetchHealth = useCallback(async () => {
-    await healthQuery.refetch();
-  }, [healthQuery]);
+    await Promise.all([
+      healthQuery.refetch(),
+      config.inferenceBaseUrl ? inferenceHealthQuery.refetch() : Promise.resolve(),
+    ]);
+  }, [healthQuery, inferenceHealthQuery, config.inferenceBaseUrl]);
 
   const value: ConsoleEnvironmentValue = useMemo(
     () => ({

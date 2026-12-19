@@ -525,3 +525,16 @@ test("validateHttpBaseUrl and normalizeBaseUrl reject unsafe URL schemes", () =>
   }
 });
 
+test("saveApiConfig persists inferenceBaseUrl and defaults healthPath to /health/ready", async () => {
+  await withStubWindow(async () => {
+    const saved = saveApiConfig({
+      baseUrl: "http://127.0.0.1:8001",
+      inferenceBaseUrl: "http://127.0.0.1:8000/",
+    });
+    assert.equal(saved.baseUrl, "http://127.0.0.1:8001");
+    assert.equal(saved.inferenceBaseUrl, "http://127.0.0.1:8000");
+    assert.equal(saved.healthPath, "/health/ready");
+    assert.equal(saved.openApiPath, "/openapi.json");
+  });
+});
+

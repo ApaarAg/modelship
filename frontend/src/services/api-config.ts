@@ -1,9 +1,11 @@
 const STORAGE_KEY_API_URL = "modelship.console.apiBaseUrl";
+const STORAGE_KEY_INFERENCE_URL = "modelship.console.inferenceBaseUrl";
 const STORAGE_KEY_HEALTH_PATH = "modelship.console.healthPath";
 const STORAGE_KEY_OPENAPI_PATH = "modelship.console.openApiPath";
 
 export interface ApiRuntimeConfig {
   baseUrl: string;
+  inferenceBaseUrl: string;
   openApiPath: string;
   healthPath: string;
   source: "env" | "storage" | "unconfigured";
@@ -50,40 +52,52 @@ export const getDefaultEnvApiUrl = (): string => {
   return normalizeBaseUrl(envVal);
 };
 
+export const getDefaultEnvInferenceUrl = (): string => {
+  const envVal = (import.meta.env?.VITE_MODELSHIP_INFERENCE_URL as string | undefined) ?? "";
+  return normalizeBaseUrl(envVal);
+};
+
 export const loadApiConfig = (): ApiRuntimeConfig => {
   const envUrl = getDefaultEnvApiUrl();
+  const envInfUrl = getDefaultEnvInferenceUrl();
   if (typeof window === "undefined") {
     return {
       baseUrl: envUrl,
+      inferenceBaseUrl: envInfUrl,
       openApiPath: "/openapi.json",
-      healthPath: "/health",
+      healthPath: "/health/ready",
       source: envUrl ? "env" : "unconfigured",
     };
   }
 
   try {
     const storedUrl = normalizeBaseUrl(window.localStorage.getItem(STORAGE_KEY_API_URL) ?? "");
+    const storedInfUrl = normalizeBaseUrl(
+      window.localStorage.getItem(STORAGE_KEY_INFERENCE_URL) ?? "",
+    );
     const openApiPath = normalizeRoutePath(
       window.localStorage.getItem(STORAGE_KEY_OPENAPI_PATH) ?? "",
       "/openapi.json",
     );
     const healthPath = normalizeRoutePath(
       window.localStorage.getItem(STORAGE_KEY_HEALTH_PATH) ?? "",
-      "/health",
+      "/health/ready",
     );
 
+    const inferenceBaseUrl = storedInfUrl || envInfUrl;
     if (storedUrl) {
-      return { baseUrl: storedUrl, openApiPath, healthPath, source: "storage" };
+      return { baseUrl: storedUrl, inferenceBaseUrl, openApiPath, healthPath, source: "storage" };
     }
     if (envUrl) {
-      return { baseUrl: envUrl, openApiPath, healthPath, source: "env" };
+      return { baseUrl: envUrl, inferenceBaseUrl, openApiPath, healthPath, source: "env" };
     }
-    return { baseUrl: "", openApiPath, healthPath, source: "unconfigured" };
+    return { baseUrl: "", inferenceBaseUrl, openApiPath, healthPath, source: "unconfigured" };
   } catch {
     return {
       baseUrl: envUrl,
+      inferenceBaseUrl: envInfUrl,
       openApiPath: "/openapi.json",
-      healthPath: "/health",
+      healthPath: "/health/ready",
       source: envUrl ? "env" : "unconfigured",
     };
   }
@@ -91,12 +105,15 @@ export const loadApiConfig = (): ApiRuntimeConfig => {
 
 export const saveApiConfig = (config: {
   baseUrl: string;
+  inferenceBaseUrl?: string;
   openApiPath?: string;
   healthPath?: string;
 }): ApiRuntimeConfig => {
   const cleanUrl = normalizeBaseUrl(config.baseUrl);
+  const cleanInfUrl =
+    config.inferenceBaseUrl !== undefined ? normalizeBaseUrl(config.inferenceBaseUrl) : undefined;
   const cleanOpenApi = normalizeRoutePath(config.openApiPath ?? "", "/openapi.json");
-  const cleanHealth = normalizeRoutePath(config.healthPath ?? "", "/health");
+  const cleanHealth = normalizeRoutePath(config.healthPath ?? "", "/health/ready");
 
   if (typeof window !== "undefined") {
     try {
@@ -104,6 +121,13 @@ export const saveApiConfig = (config: {
         window.localStorage.setItem(STORAGE_KEY_API_URL, cleanUrl);
       } else {
         window.localStorage.removeItem(STORAGE_KEY_API_URL);
+      }
+      if (cleanInfUrl !== undefined) {
+        if (cleanInfUrl) {
+          window.localStorage.setItem(STORAGE_KEY_INFERENCE_URL, cleanInfUrl);
+        } else {
+          window.localStorage.removeItem(STORAGE_KEY_INFERENCE_URL);
+        }
       }
       window.localStorage.setItem(STORAGE_KEY_OPENAPI_PATH, cleanOpenApi);
       window.localStorage.setItem(STORAGE_KEY_HEALTH_PATH, cleanHealth);
@@ -119,6 +143,7 @@ export const clearStoredApiConfig = (): ApiRuntimeConfig => {
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem(STORAGE_KEY_API_URL);
+      window.localStorage.removeItem(STORAGE_KEY_INFERENCE_URL);
       window.localStorage.removeItem(STORAGE_KEY_OPENAPI_PATH);
       window.localStorage.removeItem(STORAGE_KEY_HEALTH_PATH);
     } catch {

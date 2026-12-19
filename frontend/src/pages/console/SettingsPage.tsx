@@ -27,6 +27,7 @@ export const SettingsPage = () => {
   } = useConsoleEnvironment();
 
   const [baseUrlInput, setBaseUrlInput] = useState(config.baseUrl);
+  const [inferenceUrlInput, setInferenceUrlInput] = useState(config.inferenceBaseUrl);
   const [openApiInput, setOpenApiInput] = useState(config.openApiPath);
   const [healthInput, setHealthInput] = useState(config.healthPath);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -40,14 +41,24 @@ export const SettingsPage = () => {
       setSavedNotice(null);
       return;
     }
+    const infValidation = validateHttpBaseUrl(inferenceUrlInput);
+    if (!infValidation.valid) {
+      setUrlError(
+        infValidation.error ?? "Enter a valid http:// or https:// Inference Serving URL.",
+      );
+      setSavedNotice(null);
+      return;
+    }
     setUrlError(null);
     const updated = {
       baseUrl: validation.normalized,
+      inferenceBaseUrl: infValidation.normalized,
       openApiPath: openApiInput.trim() || "/openapi.json",
-      healthPath: healthInput.trim() || "/health",
+      healthPath: healthInput.trim() || "/health/ready",
     };
     updateConfig(updated);
     setBaseUrlInput(updated.baseUrl);
+    setInferenceUrlInput(updated.inferenceBaseUrl);
     setSavedNotice(
       updated.baseUrl
         ? `Control Plane target updated to ${updated.baseUrl}. Probing /openapi.json and health endpoint.`
@@ -58,8 +69,9 @@ export const SettingsPage = () => {
   const handleReset = () => {
     resetConfig();
     setBaseUrlInput("");
+    setInferenceUrlInput("");
     setOpenApiInput("/openapi.json");
-    setHealthInput("/health");
+    setHealthInput("/health/ready");
     setUrlError(null);
     setSavedNotice("Cleared stored Control Plane settings and local session.");
   };
@@ -130,6 +142,26 @@ export const SettingsPage = () => {
                 {urlError}
               </p>
             )}
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="settings-inference-url"
+              className="block font-geist text-[12.5px] font-medium text-white/80"
+            >
+              Inference Serving Base URL (Optional Playground Target)
+            </label>
+            <input
+              id="settings-inference-url"
+              type="url"
+              value={inferenceUrlInput}
+              onChange={(e) => {
+                setInferenceUrlInput(e.target.value);
+                if (urlError) setUrlError(null);
+              }}
+              placeholder="http://127.0.0.1:8000"
+              className="h-[42px] w-full border border-solid border-white/16 bg-[#141414] px-3 font-geist-mono text-[13px] text-white placeholder:text-white/35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+            />
           </div>
 
           <div className="grid grid-cols-1 gap-4 ipad:grid-cols-2">

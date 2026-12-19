@@ -1,5 +1,5 @@
 /* eslint-disable */
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Play } from "lucide-react";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
 import { formatTimestamp, readField, useBackendCollection } from "@/hooks/useBackendCollection";
@@ -26,9 +26,16 @@ export const PlaygroundPage = () => {
   const predictionsQ = useBackendCollection("predictions", predictionsListOp);
 
   const deployments = deploymentsQ.data?.items ?? [];
+  const inferenceBaseUrl = config.inferenceBaseUrl;
+  const playgroundSupported = Boolean(capabilities.sections.playground.supported || inferenceBaseUrl);
+
   const [selectedDeploymentId, setSelectedDeploymentId] = useState<string>("");
-  const [jsonInput, setJsonInput] = useState<string>("{\n  \n}");
+  const [jsonInput, setJsonInput] = useState<string>(
+    '{\n  "inputs": {\n    "images_base64": []\n  }\n}',
+  );
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [serveModelInfo, setServeModelInfo] = useState<Record<string, unknown> | null>(null);
+  const [serveModelError, setServeModelError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<Error | null>(null);
   const [running, setRunning] = useState(false);
@@ -38,7 +45,63 @@ export const PlaygroundPage = () => {
     latencyMs: number;
     requestId?: string;
     predictionId?: string;
+    topPrediction?: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!inferenceBaseUrl) {
+      setServeModelInfo(null);
+      setServeModelError(null);
+      return;
+    }
+    const controller = new AbortController();
+    fetch(`${inferenceBaseUrl}/v1/model`, { signal: controller.signal })
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return (await r.json()) as Record<string, unknown>;
+      })
+      .then((info) => {
+        setServeModelInfo(info);
+        setServeModelError(null);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setServeModelInfo(null);
+          setServeModelError(err instanceof Error ? err.message : "Unable to reach Inference API");
+        }
+      });
+    return () => controller.abort();
+  }, [inferenceBaseUrl]);
+
+  const handleLoadSamplePng = () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 64;
+    canvas.height = 64;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.fillStyle = "#1d4ed8";
+      ctx.fillRect(0, 0, 64, 64);
+      ctx.fillStyle = "#22d3ee";
+      ctx.fillRect(16, 16, 32, 32);
+    }
+    const dataUrl = canvas.toDataURL("image/png");
+    const b64 = dataUrl.split(",")[1] ?? "";
+    setJsonInput(JSON.stringify({ inputs: { images_base64: [b64] } }, null, 2));
+    setValidationError(null);
+  };
+
+  const handleImageFileSelect = (file: File | null) => {
+    setSelectedFile(file);
+    if (!file || isMultipart) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = String(reader.result ?? "");
+      const b64 = raw.includes(",") ? raw.split(",")[1] : raw;
+      setJsonInput(JSON.stringify({ inputs: { images_base64: [b64] } }, null, 2));
+      setValidationError(null);
+    };
+    reader.readAsDataURL(file);
+  };
 
   const activeDeployment: GenericRecord | undefined = useMemo(() => {
     if (deployments.length === 0) return undefined;
@@ -56,7 +119,8 @@ export const PlaygroundPage = () => {
 
   const handleRunPrediction = async (e: FormEvent) => {
     e.preventDefault();
-    if (!predictOp || !activeId) return;
+    if (!predictOp && !inferenceBaseUrl) return;
+    if (predictOp && !activeId) return;
 
     setValidationError(null);
     setApiError(null);
@@ -81,30 +145,76 @@ export const PlaygroundPage = () => {
 
     setRunning(true);
     try {
-      const res = await invokeOperation<Record<string, unknown>>(predictOp, {
-        pathParams: { deployment_id: activeId, id: activeId },
-        body: payload,
-        refreshPath: capabilities.auth.refresh?.path,
-      });
+      let resData: Record<string, unknown>;
+      let resStatus: number;
+      let resLatency: number;
+      let resReqId: string | undefined;
+
+      if (inferenceBaseUrl && !predictOp) {
+        const t0 = performance.now();
+        const resp = await fetch(`${inferenceBaseUrl}/v1/predict`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(10000),
+        });
+        resLatency = Math.round((performance.now() - t0) * 10) / 10;
+        resStatus = resp.status;
+        resReqId = resp.headers.get("x-request-id") ?? undefined;
+        const parsed = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!resp.ok) {
+          throw new ApiClientError(
+            String(parsed.message ?? `Inference API returned HTTP ${resp.status}`),
+            { status: resp.status, requestId: resReqId },
+          );
+        }
+        resData = parsed;
+      } else {
+        const res = await invokeOperation<Record<string, unknown>>(predictOp!, {
+          pathParams: { deployment_id: activeId, id: activeId },
+          body: payload,
+          refreshPath: capabilities.auth.refresh?.path,
+        });
+        resData = res.data;
+        resStatus = res.status;
+        resLatency = res.latencyMs;
+        resReqId = res.requestId;
+      }
+
       const recId =
-        typeof res.data === "object" && res.data
-          ? readField(res.data, "prediction_id", "id")
+        typeof resData === "object" && resData
+          ? readField(resData, "prediction_id", "id")
           : undefined;
+      let topPrediction: string | undefined;
+      const outputs = resData?.outputs as Record<string, unknown> | undefined;
+      const labels = serveModelInfo?.class_labels as string[] | undefined;
+      const logitsBatch = outputs?.logits as number[][] | undefined;
+      if (Array.isArray(logitsBatch) && Array.isArray(logitsBatch[0]) && Array.isArray(labels)) {
+        const row = logitsBatch[0];
+        let maxIdx = 0;
+        for (let i = 1; i < row.length; i += 1) {
+          if (row[i] > row[maxIdx]) maxIdx = i;
+        }
+        if (labels[maxIdx]) topPrediction = labels[maxIdx];
+      }
+
       setResult({
-        data: res.data,
-        status: res.status,
-        latencyMs: res.latencyMs,
-        requestId: res.requestId,
+        data: resData,
+        status: resStatus,
+        latencyMs: resLatency,
+        requestId: resReqId,
         predictionId: recId && recId !== "—" ? recId : undefined,
+        topPrediction,
       });
       pushNotice({
         kind: "success",
         title: "Prediction executed",
-        detail: `Deployment ${activeId} responded in ${res.latencyMs} ms`,
+        detail: `Inference responded in ${resLatency} ms`,
       });
       if (predictionsListOp) predictionsQ.refetch();
     } catch (err) {
-      const errObj = err instanceof Error ? err : new ApiClientError("Prediction request failed", { status: 0 });
+      const errObj =
+        err instanceof Error ? err : new ApiClientError("Prediction request failed", { status: 0 });
       setApiError(errObj);
       pushNotice({
         kind: "error",
@@ -123,13 +233,13 @@ export const PlaygroundPage = () => {
         description="Test live deployed models against the Control Plane prediction contract. Supported input formats and schemas reflect the active deployment and OpenAPI definition."
       />
 
-      {!capabilities.sections.playground.supported ? (
+      {!playgroundSupported ? (
         <EndpointGapState
           featureName="Model Playground"
           reason={capabilities.sections.playground.reason}
           hasBaseUrl={Boolean(config.baseUrl)}
         />
-      ) : deployments.length === 0 && !deploymentsQ.isLoading ? (
+      ) : deployments.length === 0 && !deploymentsQ.isLoading && !inferenceBaseUrl ? (
         <EmptyWorkspaceState
           title="No deployments available to test"
           description="Start at least one deployment before running interactive predictions in the Playground."
@@ -188,16 +298,23 @@ export const PlaygroundPage = () => {
                 <div className="py-2">
                   <dt className="text-white/50">Serving Endpoint</dt>
                   <dd className="mt-1 break-all font-geist-mono text-[11px] text-white/80">
-                    {predictOp?.method} {predictOp?.path}
+                    {predictOp
+                      ? `${predictOp.method} ${predictOp.path}`
+                      : `POST ${inferenceBaseUrl}/v1/predict`}
                   </dd>
                 </div>
               </dl>
             )}
 
-            {predictOp?.requestBodySchema && (
+            {serveModelError && (
+              <p role="alert" className="font-geist text-[12px] text-[#FCA5A5]">
+                Serving /v1/model error: {serveModelError}
+              </p>
+            )}
+            {(serveModelInfo || predictOp?.requestBodySchema) && (
               <JsonViewer
-                title="OpenAPI Input Contract"
-                value={predictOp.requestBodySchema}
+                title={serveModelInfo ? "Serving /v1/model Contract" : "OpenAPI Input Contract"}
+                value={serveModelInfo ?? predictOp?.requestBodySchema}
               />
             )}
           </section>
@@ -222,13 +339,33 @@ export const PlaygroundPage = () => {
                   />
                 </div>
               ) : (
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="playground-json-input"
-                    className="block font-geist text-[12.5px] font-medium text-white/75"
-                  >
-                    JSON Input
-                  </label>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="playground-json-input"
+                      className="block font-geist text-[12.5px] font-medium text-white/75"
+                    >
+                      JSON Input (PredictRequest)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleLoadSamplePng}
+                        className="cursor-pointer border border-solid border-cyan-400/50 bg-cyan-500/[0.12] px-2.5 py-1 font-geist text-[11.5px] text-cyan-100 hover:bg-cyan-500/[0.2]"
+                      >
+                        Load Sample PNG
+                      </button>
+                      <label className="cursor-pointer border border-solid border-white/20 px-2.5 py-1 font-geist text-[11.5px] text-white/80 hover:border-white/50">
+                        Upload Image
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleImageFileSelect(e.target.files?.[0] ?? null)}
+                          className="sr-only"
+                        />
+                      </label>
+                    </div>
+                  </div>
                   <textarea
                     id="playground-json-input"
                     value={jsonInput}
@@ -247,7 +384,11 @@ export const PlaygroundPage = () => {
 
               <button
                 type="submit"
-                disabled={running || !activeId || (capabilities.auth.login && !permissions.canRunPredictions)}
+                disabled={
+                  running ||
+                  (!inferenceBaseUrl && !activeId) ||
+                  (Boolean(capabilities.auth.login) && !permissions.canRunPredictions)
+                }
                 className="inline-flex h-[42px] cursor-pointer items-center gap-2 border border-solid border-[#d9d9d9] bg-[#d9d9d9] px-5 font-geist text-[13px] font-medium text-[#232323] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Play className="size-3.5" aria-hidden="true" />
@@ -278,6 +419,12 @@ export const PlaygroundPage = () => {
                     <dt className="text-white/45">Measured Latency</dt>
                     <dd className="mt-0.5 tabular-nums text-white">{result.latencyMs} ms</dd>
                   </div>
+                  {result.topPrediction && (
+                    <div className="col-span-2">
+                      <dt className="text-white/45">Top Predicted Class</dt>
+                      <dd className="mt-0.5 text-cyan-300">{result.topPrediction}</dd>
+                    </div>
+                  )}
                   {result.requestId && (
                     <div className="col-span-2">
                       <dt className="text-white/45">Request ID</dt>

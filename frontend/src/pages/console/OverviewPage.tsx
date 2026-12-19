@@ -47,9 +47,19 @@ export const OverviewPage = () => {
     capabilities.bindings.deployments.list,
     selectedEnvironment !== "all" ? { environment: selectedEnvironment } : undefined,
   );
+  const targetMonitoringDeploymentId = (() => {
+    const items = deploymentsQ.data?.items ?? [];
+    const active = items.find((d) => String(d.status ?? "").toUpperCase() === "ACTIVE");
+    const chosen = active ?? items[0];
+    return chosen?.deployment_id ? String(chosen.deployment_id) : undefined;
+  })();
+  const monitoringOp = targetMonitoringDeploymentId
+    ? (capabilities.bindings.monitoring.list ?? capabilities.bindings.monitoring.actions.drift)
+    : undefined;
   const monitoringQ = useBackendCollection(
     "monitoring",
-    capabilities.bindings.monitoring.list ?? capabilities.bindings.monitoring.actions.drift,
+    monitoringOp,
+    targetMonitoringDeploymentId ? { deployment_id: targetMonitoringDeploymentId } : undefined,
   );
   const alertsQ = useBackendCollection("alerts", capabilities.bindings.alerts.list);
 
@@ -681,7 +691,7 @@ export const OverviewPage = () => {
         </div>
 
         <div className="grid grid-cols-1 divide-y divide-white/10 desktop-sm:grid-cols-5 desktop-sm:divide-x desktop-sm:divide-y-0">
-          {emptyStateDefinitions.map((item) => (
+          {(activeEmptyStates.length > 0 ? activeEmptyStates : []).map((item) => (
             <div key={item.key} className="flex flex-col justify-between p-4">
               <div>
                 <div className="flex items-center justify-between gap-2">

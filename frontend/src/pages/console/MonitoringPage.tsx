@@ -47,10 +47,29 @@ export const MonitoringPage = () => {
   const deploymentsOp = capabilities.bindings.deployments.list;
   const alertsOp = capabilities.bindings.alerts.list;
 
-  const metricsQ = useBackendCollection("monitoring", metricsOp);
-  const driftQ = useBackendCollection("monitoring-drift", driftOp);
-  const perfQ = useBackendCollection("monitoring-perf", perfOp);
   const deploymentsQ = useBackendCollection("deployments", deploymentsOp);
+  const targetDeploymentId = useMemo(() => {
+    const items = deploymentsQ.data?.items ?? [];
+    const active = items.find((d) => String(d.status ?? "").toUpperCase() === "ACTIVE");
+    const chosen = active ?? items[0];
+    return chosen?.deployment_id ? String(chosen.deployment_id) : undefined;
+  }, [deploymentsQ.data?.items]);
+
+  const metricsQ = useBackendCollection(
+    "monitoring",
+    metricsOp,
+    targetDeploymentId ? { deployment_id: targetDeploymentId } : undefined,
+  );
+  const driftQ = useBackendCollection(
+    "monitoring-drift",
+    targetDeploymentId ? driftOp : undefined,
+    targetDeploymentId ? { deployment_id: targetDeploymentId } : undefined,
+  );
+  const perfQ = useBackendCollection(
+    "monitoring-perf",
+    targetDeploymentId ? perfOp : undefined,
+    targetDeploymentId ? { deployment_id: targetDeploymentId } : undefined,
+  );
   const alertsQ = useBackendCollection("alerts", alertsOp);
 
   const series = useMemo(() => extractSeries(metricsQ.data?.raw), [metricsQ.data?.raw]);
