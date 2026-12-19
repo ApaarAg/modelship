@@ -12,6 +12,11 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        # Widen legacy VARCHAR(32) version_num before recording the 44-char 0004 revision ID.
+        op.execute("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)")
+
     op.create_index(
         "uq_deployments_env_active",
         "deployments",
