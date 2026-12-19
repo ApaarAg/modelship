@@ -54,6 +54,7 @@ class ServingSettings(BaseSettings):
     capture_prediction_outcomes: bool = True
     monitoring_auth_token: str | None = None
     reference_profile_path: Path | None = None
+    cors_origins: list[str] = Field(default_factory=list)
 
     @field_validator(
         "package_dir",
@@ -74,6 +75,25 @@ class ServingSettings(BaseSettings):
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
         return str(value).strip()
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                import json
+
+                loaded = json.loads(raw)
+                return [str(v).strip() for v in loaded if str(v).strip()]
+            return [part.strip() for part in raw.split(",") if part.strip()]
+        if isinstance(value, (list, tuple)):
+            return [str(v).strip() for v in value if str(v).strip()]
+        raise ValueError("cors_origins must be a list or comma-separated string.")
 
     @model_validator(mode="after")
     def _validate_production_posture(self) -> Self:

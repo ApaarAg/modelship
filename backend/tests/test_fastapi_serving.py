@@ -326,3 +326,23 @@ def test_p05a_decompression_bomb_batch_limits_and_package_max_request_bytes(
             bomb_resp = client.post("/v1/predict", json={"inputs": {"images_base64": [small_b64]}})
             assert bomb_resp.status_code == 422
             assert bomb_resp.json()["error_code"] == "invalid_input"
+
+
+def test_serving_cors_headers_when_configured() -> None:
+    app = create_app(
+        ServingSettings(
+            cors_origins=["http://localhost:3000"],
+        )
+    )
+    with TestClient(app) as client:
+        preflight = client.options(
+            "/v1/predict",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Content-Type",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "http://localhost:3000"
+        assert preflight.headers.get("access-control-allow-credentials") is None

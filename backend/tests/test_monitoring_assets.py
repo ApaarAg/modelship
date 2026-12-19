@@ -99,7 +99,12 @@ def test_prometheus_and_grafana_assets_reference_real_metrics() -> None:
 
 
 def test_docker_compose_monitoring_profile_validates_cleanly() -> None:
-    compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose_file = (
+        REPO_ROOT / "docker-compose.yml"
+        if (REPO_ROOT / "docker-compose.yml").is_file()
+        else REPO_ROOT.parent / "docker-compose.yml"
+    )
+    compose_text = compose_file.read_text(encoding="utf-8")
     assert 'profiles: ["monitoring"]' in compose_text
     assert "prom/prometheus:" in compose_text
     assert "grafana/grafana:" in compose_text
@@ -116,7 +121,7 @@ def test_docker_compose_monitoring_profile_validates_cleanly() -> None:
             "--profile",
             "monitoring",
             "-f",
-            str(REPO_ROOT / "docker-compose.yml"),
+            str(compose_file),
             "config",
             "--quiet",
         ],

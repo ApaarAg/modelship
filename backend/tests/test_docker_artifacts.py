@@ -52,7 +52,11 @@ def test_dockerfile_requirements_and_dockerignore_security_hygiene() -> None:
 
 
 def test_docker_compose_config_validates_cleanly() -> None:
-    compose_file = REPO_ROOT / "docker-compose.yml"
+    compose_file = (
+        REPO_ROOT / "docker-compose.yml"
+        if (REPO_ROOT / "docker-compose.yml").is_file()
+        else REPO_ROOT.parent / "docker-compose.yml"
+    )
     compose_text = compose_file.read_text(encoding="utf-8")
     assert "postgres:16-alpine" in compose_text
     assert "modelship_pgdata:" in compose_text

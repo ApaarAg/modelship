@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -245,6 +246,15 @@ def create_app(
     )
     api.state.inference_service = service
     api.state.metrics_registry = service.metrics_registry
+    if cfg.cors_origins:
+        api.add_middleware(
+            CORSMiddleware,
+            allow_origins=cfg.cors_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Content-Type", "X-Request-ID"],
+            expose_headers=["X-Request-ID"],
+        )
     api.add_middleware(
         RequestLimitAndIDMiddleware,
         max_request_bytes=service.effective_max_request_bytes,
