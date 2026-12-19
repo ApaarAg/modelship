@@ -29,7 +29,7 @@ Lightweight Inference Runtime (uvicorn modelship.serve.app:app, port 8000)
 
 ## Database & Migrations
 
-Control Plane tables are managed through Alembic revisions `0003_control_plane_tables` and `0004_control_plane_sod_and_active_deployment` (`migrations/versions/0003_control_plane_tables.py`, `0004_control_plane_sod_and_active_deployment.py`), building cleanly atop `0001_deployments_and_predictions` and `0002_monitoring_tables`:
+Control Plane tables are managed through Alembic revisions `0003_control_plane_tables`, `0004_control_plane_sod_and_active_deployment`, and `0005_durable_job_queue` (`migrations/versions/0003_control_plane_tables.py`, `0004_control_plane_sod_and_active_deployment.py`, `0005_durable_job_queue.py`), building cleanly atop `0001_deployments_and_predictions` and `0002_monitoring_tables`:
 
 - Auth, Approvals & Audit: `cp_users`, `cp_refresh_sessions`, `cp_approval_requests`, `cp_audit_logs`
 - Catalog & Lifecycle Metadata: `cp_models`, `cp_experiment_runs`, `cp_candidates`, `cp_releases`, `cp_promotions`, `cp_exports`, `cp_deployment_packages`
@@ -79,6 +79,34 @@ docker compose --profile control-plane up -d --build
 
 ## Operational & Durability Limitations
 
-- **In-Process Background Jobs**: `POST /v1/candidates/{candidate_id}/evaluate` (`async_mode=True`) dispatches work on an in-process `ThreadPoolExecutor` tracked in PostgreSQL (`cp_background_jobs`), with a conflict guard rejecting duplicate concurrent gate jobs for the same candidate (`409 Conflict`). Jobs do **not** survive process crashes or restarts; during Control Plane startup, any leftover `QUEUED` or `RUNNING` jobs from an interrupted process are automatically transitioned to `FAILED` so rows do not remain permanently stuck in `RUNNING`.
-- **Single-Instance Rate Limiting**: The built-in sliding-window rate limiter is bounded in memory (`max_keys=10000`) per Control Plane process and does not coordinate across multiple replicas.
+- **Durable Job Queue & Independent Workers**: `POST /v1/candidates/{candidate_id}/evaluate` (`async_mode=True`) validates the payload against `CandidateGateJobPayload`, persists a `QUEUED` row in `cp_background_jobs`, and returns `202 Accepted` without executing work inside the API process. Independent worker processes (`mship worker run`, or `docker compose --profile control-plane up -d worker`) claim jobs atomically via PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED`, renew heartbeats/leases, recover expired leases, and retry with exponential backoff up to `max_attempts` (at-least-once semantics; job handlers must be idempotent). API restarts never abort queued or running worker jobs. Job queue metrics are exposed with bounded labels at `GET /v1/jobs/metrics`.
+- **Shared Multi-Replica Rate Limiting**: The sliding-window rate limiter (`cp_rate_limit_events`) uses PostgreSQL transaction-scoped advisory locks (`pg_advisory_xact_lock(hashtext(:key))`) for atomic enforcement across multiple Control Plane replicas and fails closed (`HTTP 503`) on database outage.
 - **Artifact Access Rules**: Only safe identifiers (`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`) resolved strictly under `MODELSHIP_CP_ARTIFACTS_DIR` are accepted. Host filesystem paths are stripped/scrubbed before serialization, and raw weight/ONNX binaries are never served over Control Plane JSON endpoints.
+
+## Production Operations: Backup, Restore & Secret Rotation
+
+### PostgreSQL Backup & Restore
+
+```bash
+# Create custom-format backup
+docker compose exec -T postgres pg_dump -U modelship -d modelship_deploy -F c -f /tmp/modelship_backup.dump
+
+# Restore into an isolated target database
+docker compose exec -T postgres psql -U modelship -d postgres -c "CREATE DATABASE modelship_restore_verify OWNER modelship;"
+docker compose exec -T postgres pg_restore -U modelship -d modelship_restore_verify --no-owner /tmp/modelship_backup.dump
+```
+
+### Secret & Signing-Key Rotation
+
+- **JWT Secret**: Update `MODELSHIP_CP_JWT_SECRET` (or `MODELSHIP_CP_JWT_SECRET_FILE`) with a new >=32-character high-entropy secret and restart Control Plane replicas; existing access tokens expire within `MODELSHIP_CP_ACCESS_TOKEN_TTL_SECONDS` (default 900s).
+- **Ed25519 Signing Keys**: Retire old keys in `trust_policy.json` (preserving historical verification) or revoke compromised keys before issuing new release signatures.
+
+### Verification Commands
+
+```bash
+# Non-PostgreSQL unit & API suite
+pytest -q -m "not postgres"
+
+# PostgreSQL 16 integration suite (fails if DB is unavailable)
+MODELSHIP_REQUIRE_POSTGRES=1 MODELSHIP_TEST_POSTGRES_URL="postgresql+psycopg://modelship:<pw>@127.0.0.1:5432/modelship_test" pytest -q -m postgres
+```

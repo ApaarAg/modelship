@@ -1,27 +1,139 @@
 # ModelShip
 
-**ModelShip** is an open-source ML Release Engineering Toolkit for managing the ML model release lifecycle:
+**ModelShip** is a developer-first **ML Release Engineering Toolkit** that brings deterministic packaging, cryptographic release governance, isolated ONNX inference serving, drift monitoring, and safe rollback execution to machine learning lifecycles:
 
-`Train → Package → Validate → Release → Deploy → Monitor → Rollback`
+`Train → Experiment → Candidate → Quality Gate → Release (Ed25519 Signed) → Approval (SoD) → ONNX Export → Package → Deploy → Predict → Monitor → Alert → Rollback`
 
-## Implemented Milestones
+ModelShip is designed for user-supplied PyTorch models and datasets rather than a single hardcoded model or dataset (Oxford-IIIT Pets and ResNet18/custom CNNs are included as reference integrations).
 
-- **Milestone 1 (Project Foundation):** `src/modelship` layout, `ModelShipConfig`, structured logging, `ModelShipError` hierarchy, `mship doctor`, `mship version`.
-- **Milestone 2 (Core Contracts & Artifact Integrity):** Pydantic 2 contracts, restricted canonical JSON, deterministic SHA-256 hashing (`mship hash`), candidate manifest verification (`mship candidate validate`).
-- **Data Pipeline (Oxford-IIIT Pets):** Verified download & safe extraction, image inspection & quarantine, deterministic 65/15/20 stratified splitting with locked official `test` set, validation, and local DVC pipeline (`mship data ...`).
-- **Milestone 3 (Training Pipeline):** Manifest-backed `PetsManifestDataset`, ResNet18 training loop, Safetensors checkpoints, and MLflow 3 SQLite tracking (`mship train ...`).
-- **Milestone 4 (Custom PyTorch Experimentation):** Modular custom CNNs (`custom_cnn`, `deeper_cnn`, `bn_dropout_cnn`, `residual_cnn`, `resnet18`), optimizers/schedulers/augmentations, classification evaluation metrics, multi-run comparison, and CLI (`mship experiment ...`, `mship model summary`).
-- **Milestone 5 (Candidate Packaging & Quality Gates):** General-purpose candidate packaging, independent structured verification (`verification_report.json`), preprocessing consistency checks, independent `gate` dataset evaluation, configurable thresholds (`PASS`/`FAIL`/`INCOMPLETE`), Python SDK (`modelship`), and CLI (`mship candidate create|verify|evaluate|report|validate`).
-- **Milestone 6 (Release Engineering, Signed Receipts & Authorization):** Canonical float-free `ReleaseReceipt`, independent verification (`VALID`/`INVALID`/`INCOMPLETE`), Ed25519 detached signatures & separated `TrustPolicy`, GitHub Artifact Attestations (`gh attestation verify`), locked release state machine (`CREATED` → `VERIFIED` → `ACTIVE`/`SUPERSEDED`/`REVOKED`), `PromotionAuthorization` (honest solo mode + team separation-of-duties hook), `RollbackAuthorization`, and CLI (`mship release ...`).
-- **Milestone 7 (ONNX Export, Deployment Packages, FastAPI Serving & Deployment Records):** Framework-agnostic `ModelExporter` + PyTorch-to-ONNX export & parity validation (`mship export ...`), PyTorch-free verifiable `DeploymentPackage`, PIL/NumPy & tensor preprocessors, `ONNXRuntimeInferenceRuntime`, FastAPI inference API (`/health/live`, `/health/ready`, `/v1/model`, `/v1/predict`), PostgreSQL + SQLAlchemy 2.x + Alembic deployment/prediction records (`serve_unrecorded` & `fail_closed`), PyTorch-free multi-stage Docker & Compose stack, and `mship deploy ...` CLI/SDK.
-- **Milestone 8 (Monitoring, Observability, Drift Detection & Model Performance):** Thread-safe bounded `MetricsRegistry` & Prometheus `/metrics` endpoint, extensible model-agnostic input/output/evaluation adapters, Alembic `0002_monitoring_tables` persistence (`monitoring_snapshots`, `drift_evaluations`, `ground_truth_labels`, `performance_evaluations`, `monitoring_alerts`, `prediction_outcomes`), PSI/KS/Chi-square input & prediction drift detection, duplicate-protected delayed ground-truth labeling & evaluation, deduplicated alerting (no automatic rollback), `mship monitor ...` CLI/SDK, and optional Prometheus + Grafana Compose stack.
-- **Milestone 9 (Control Plane & Frontend Enablement):** Standalone authenticated FastAPI Control Plane (`modelship.control_plane.app:app`, 65 HTTP operations including 63 `/v1/...` routes) separated cleanly from the PyTorch-free ONNX serving container (`modelship.serve.app:app`), Scrypt password hashing + HS256 JWTs + revocable refresh sessions (`cp_refresh_sessions`), role-based access control (`viewer` / `operator` / `approver`), immutable audit logging (`cp_audit_logs`), bounded `ArtifactStore` (`artifact://...` URIs), PostgreSQL Alembic `0003_control_plane_tables`, async quality gate job polling (`202` + `/v1/jobs/{id}`), single-in-flight safe rollback execution engine, and GitHub Actions CI.
+---
+
+## Key Capabilities (Milestones 1–12.1)
+
+- **Contracts & Artifact Integrity (M1–M2):** Pydantic v2 contracts, canonical float-free JSON serialization, deterministic SHA-256 hashing (`mship hash`), and manifest validation.
+- **Training & Experimentation (M3–M4):** PyTorch training loop with Safetensors checkpoints, MLflow 3 SQLite tracking, configurable optimizers/schedulers/augmentations, and custom architectures (`custom_cnn`, `deeper_cnn`, `bn_dropout_cnn`, `residual_cnn`, `resnet18`).
+- **Candidate Packaging & Quality Gates (M5):** Independent candidate verification (`verification_report.json`), preprocessing consistency checks, and thresholded gate evaluation (`PASS` / `FAIL` / `INCOMPLETE`).
+- **Release Engineering & Separation of Duties (M6):** Immutable `ReleaseReceipt`, Ed25519 detached signatures with `TrustPolicy` key retirement/revocation, GitHub Artifact Attestations (`gh attestation verify`), and team Separation of Duties (`requested_by != approved_by`).
+- **ONNX Export & PyTorch-Free Serving (M7):** PyTorch-to-ONNX export with numerical parity validation, verifiable `DeploymentPackage`, and a lightweight FastAPI + ONNX Runtime server (`modelship.serve.app:app`) strictly isolated from `torch`, `mlflow`, `scipy`, `jwt`, and `modelship.control_plane`.
+- **Monitoring, Drift & Alerting (M8):** Bounded Prometheus `/metrics`, PSI/KS/Chi-square input & prediction drift detection, delayed ground-truth label ingestion, performance evaluation, and deduplicated alerts.
+- **Control Plane & Governance API (M9–M10.1):** Authenticated FastAPI Control Plane (`modelship.control_plane.app:app`), Scrypt password hashing, HS256 JWTs + revocable refresh sessions (`cp_refresh_sessions`), RBAC (`viewer` / `operator` / `approver`), append-only audit logs (`cp_audit_logs`), and OpenAPI-documented `/v1/*` endpoints for external UI/CLI clients.
+- **Durable Worker Queue & Multi-Replica Hardening (M11–M12.1):** PostgreSQL-backed job queue (`SELECT FOR UPDATE SKIP LOCKED`) with leases, heartbeats, exponential-backoff retries, expired-lease recovery (`mship worker run`), atomic PostgreSQL advisory-lock rate limiting (`cp_rate_limit_events`), and DB-backed job Prometheus metrics (`GET /v1/jobs/metrics`).
+
+---
+
+## Technology Stack
+
+| Layer | Technologies |
+| :--- | :--- |
+| **Backend & API** | Python 3.12, FastAPI, Pydantic v2, Pydantic Settings, Uvicorn, Typer CLI |
+| **ML & Inference** | PyTorch, Safetensors, MLflow 3, ONNX, ONNX Runtime, Pillow, NumPy |
+| **Database & Migrations** | PostgreSQL 16, SQLAlchemy 2.x, Alembic (`0001`–`0007`), Psycopg 3 |
+| **Security** | Ed25519 (`cryptography`), HS256 JWT (`PyJWT`), Salted Scrypt, PostgreSQL advisory locks |
+| **Client Integration** | OpenAPI 3.1, REST/JSON, Python SDK, Typer CLI |
+| **Observability & Containers** | Prometheus, Grafana, Docker, Docker Compose, GitHub Actions CI |
+
+---
+
+## High-Level Architecture
+
+```mermaid
+flowchart LR
+    UI["External UI / HTTP Clients"] -->|HTTP /v1/*| CP["Control Plane API<br/>(FastAPI :8001)"]
+    CP -->|SQLAlchemy + Alembic| PG[("PostgreSQL 16<br/>Metadata, RBAC, Jobs, Rate Limits")]
+    CP -->|Read/Write| ART["Artifact Storage<br/>(.modelship/artifacts)"]
+    WK["Durable Worker<br/>(mship worker run)"] -->|SKIP LOCKED + Leases| PG
+    WK -->|PyTorch / Gate Eval| ART
+    CP -->|Deploy / Rollback| SRV["Inference Serving API<br/>(ONNX Runtime :8000, PyTorch-free)"]
+    SRV -->|Telemetry & Outcomes| PG
+    SRV -->|/metrics| PROM["Prometheus & Grafana"]
+```
+
+---
+
+## Component Responsibilities
+
+- **Control Plane (`src/modelship/control_plane/`):** Exposes authenticated REST APIs for experiments, candidates, releases, approvals, ONNX exports, deployments, monitoring, rollbacks, jobs, and audit logs. Enforces RBAC, SoD, and shared PostgreSQL rate limiting.
+- **Durable Worker (`src/modelship/control_plane/jobs/`):** Independent process (`mship worker run`) claiming queued jobs atomically from `cp_background_jobs` via `SELECT FOR UPDATE SKIP LOCKED`, renewing leases via heartbeats, recovering expired leases, and retrying transient failures.
+- **Inference Serving (`src/modelship/serve/`):** Lightweight, PyTorch-free FastAPI + ONNX Runtime service (`/health/live`, `/health/ready`, `/v1/model`, `/v1/predict`, `/metrics`) with image decompression-bomb guards and `serve_unrecorded` / `fail_closed` persistence modes.
+- **CLI & SDK (`src/modelship/cli/`, `src/modelship/sdk.py`):** Typer CLI (`mship`) and Python SDK for training, evaluation, signing, export, deployment, monitoring, and worker execution.
+
+---
+
+## Quickstart
+
+### 1. Docker Compose (PostgreSQL 16 + Control Plane + Worker)
+
+```powershell
+# Start PostgreSQL 16, Control Plane (:8001), and Durable Worker
+docker compose --profile control-plane up -d --build
+
+# Check readiness
+curl.exe -s http://127.0.0.1:8001/health/ready
+```
+
+Optional monitoring stack (Prometheus `:9090` + Grafana `:3000`, bound to `127.0.0.1`):
+
+```powershell
+docker compose --profile monitoring up -d
+```
+
+### 2. Native Development Setup (Windows PowerShell)
+
+```powershell
+uv venv --python 3.12
+.\.venv\Scripts\Activate.ps1
+uv pip install -e ".[dev]"
+
+# Verify CLI & environment
+mship --help
+mship doctor
+```
+
+Copy `.env.example` to `.env` and configure `MODELSHIP_CP_*` and `MODELSHIP_SERVE_*` variables. Production environments (`MODELSHIP_CP_ENVIRONMENT=production`, `MODELSHIP_SERVE_ENVIRONMENT=production`) fail closed if strong JWT secrets, monitoring tokens, signature verification, or non-placeholder database credentials are missing.
+
+---
+
+## Testing & Verification Commands
+
+```powershell
+# Full non-PostgreSQL unit & API suite (271 tests)
+.venv\Scripts\python.exe -m pytest -q -m "not postgres"
+
+# PostgreSQL 16 integration suite (9 tests; fails if DB is unavailable)
+$env:MODELSHIP_REQUIRE_POSTGRES = "1"
+$env:MODELSHIP_TEST_POSTGRES_URL = "postgresql+psycopg://modelship:<pw>@127.0.0.1:5432/modelship_test"
+.venv\Scripts\python.exe -m pytest -q -m postgres
+
+# Lint, formatting & serving import isolation
+.venv\Scripts\python.exe -m ruff check src tests
+.venv\Scripts\python.exe -m ruff format --check src tests
+.venv\Scripts\python.exe -c "import sys, modelship.serve.app; assert not any(m in sys.modules for m in ('torch','torchvision','mlflow','scipy','jwt','modelship.control_plane'))"
+```
+
+---
+
+## Current Status & Known Limitations
+
+- **Verified:** M1–M12.1 backend, Alembic migrations `0001`–`0007`, PostgreSQL `pg_dump`/`pg_restore` parity, multi-worker lease recovery, and Docker Compose builds.
+- **Known Limitations:**
+  - **Artifact Storage:** Model weights, ONNX exports, and deployment packages are stored on local/shared POSIX filesystem storage (`MODELSHIP_CP_ARTIFACTS_DIR`) rather than object storage (S3/GCS). Multi-node deployments require a shared volume.
+  - **Local Benchmarks:** Observed local Docker Compose throughput (`191.5 req/s` on `/health/ready`, `135.2 req/s` on authenticated `/v1/deployments` at 8 concurrent workers) reflects local development hardware, not production capacity targets.
+
+---
 
 ## Documentation
 
 - [Architecture Overview](docs/architecture.md)
+- [System Design & Interview Q&A](docs/system-design.md)
+- [End-to-End Data Flow](docs/data-flow.md)
+- [Scalability & Performance](docs/scalability.md)
+- [Failure Recovery & Resilience](docs/failure-recovery.md)
+- [Security Architecture](docs/security.md)
+- [API Reference Overview](docs/api-reference.md) & [Full Route Inventory](docs/api_reference.md)
+- [Testing & Verification Guide](docs/testing.md)
+- [Troubleshooting & Runbook](docs/troubleshooting.md)
+- [Architecture Decision Records (ADRs)](docs/adr/0001-separate-control-plane-and-pytorch-free-serving.md)
 - [Control Plane Architecture](docs/control_plane.md)
-- [Control Plane API Reference](docs/api_reference.md)
 - [Authentication & Session Security](docs/authentication.md)
 - [RBAC Permissions & Separation of Duties](docs/permissions.md)
 - [Safe Rollback Execution Engine](docs/rollback_execution.md)
@@ -33,16 +145,3 @@
 - [Release Engineering & Signed Receipts](docs/release_engineering.md)
 - [Model Deployment, ONNX Export & FastAPI Serving](docs/deployment_and_serving.md)
 - [Monitoring, Observability & Drift Detection](docs/monitoring_and_observability.md)
-
-## Quickstart (Windows PowerShell)
-
-```powershell
-uv venv --python 3.12
-.\.venv\Scripts\Activate.ps1
-uv pip install -e ".[dev]"
-
-mship --help
-mship doctor
-mship data status
-mship model summary --arch residual_cnn
-```
