@@ -22,7 +22,7 @@ services:
 
   api:
     build:
-      context: .
+      context: ./backend
       dockerfile: Dockerfile
     depends_on:
       postgres:
@@ -76,7 +76,7 @@ services:
     ports:
       - "${PROMETHEUS_BIND_HOST:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
-      - "./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
+      - "./backend/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
       # Optional when MODELSHIP_SERVE_MONITORING_AUTH_TOKEN is enabled: mount token directory read-only
       # - "./monitoring/prometheus/secrets:/etc/prometheus/secrets:ro"
       - "modelship_promdata:/prometheus"
@@ -97,13 +97,13 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:-modelship_local_dev_pw}
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
-      - "./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro"
-      - "./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro"
+      - "./backend/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro"
+      - "./backend/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro"
       - "modelship_grafanadata:/var/lib/grafana"
 
   control-plane:
     build:
-      context: .
+      context: ./backend
       dockerfile: Dockerfile.control_plane
     profiles: ["control-plane"]
     depends_on:
@@ -115,7 +115,7 @@ services:
       MODELSHIP_CP_PORT: 8001
       MODELSHIP_CP_DATABASE_URL: ${MODELSHIP_CP_DATABASE_URL:-postgresql+psycopg://modelship:modelship_local_dev_pw@postgres:5432/modelship_deploy}
       MODELSHIP_CP_JWT_SECRET: ${MODELSHIP_CP_JWT_SECRET:-dev-only-control-plane-jwt-secret-32chars!}
-      MODELSHIP_CP_CORS_ORIGINS: ${MODELSHIP_CP_CORS_ORIGINS:-["http://localhost:5173"]}
+      MODELSHIP_CP_CORS_ORIGINS: ${MODELSHIP_CP_CORS_ORIGINS:-["http://localhost:3000","http://localhost:5173"]}
       MODELSHIP_CP_WORK_DIR: /app/.modelship
       MODELSHIP_CP_ARTIFACTS_DIR: /app/.modelship/artifacts
       MODELSHIP_CP_DATA_DIR: /app/.modelship/data
@@ -127,7 +127,7 @@ services:
 
   worker:
     build:
-      context: .
+      context: ./backend
       dockerfile: Dockerfile.control_plane
     profiles: ["control-plane"]
     depends_on:
