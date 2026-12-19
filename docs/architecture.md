@@ -9,7 +9,7 @@ ModelShip separates **ML experimentation, governance, and orchestration** (Contr
 ```mermaid
 flowchart TB
     subgraph Client["Client Layer"]
-        FE["External UI / HTTP Clients"]
+        FE["React + TypeScript Console<br/>(frontend/src/*)"]
         CLI["mship Typer CLI & SDK"]
     end
 

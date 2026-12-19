@@ -39,7 +39,10 @@ $env:MODELSHIP_TEST_POSTGRES_URL = "postgresql+psycopg://modelship:<pw>@127.0.0.
 # Serving import isolation (must report [])
 .venv\Scripts\python.exe -c "import sys, modelship.serve.app; bad = [m for m in ('torch','torchvision','mlflow','scipy','jwt','modelship.control_plane') if m in sys.modules]; print('ISOLATION_FOUND:', bad); raise SystemExit(1 if bad else 0)"
 
-# Docker Compose validation & image build
+# Frontend TypeScript & Vite build (from frontend/)
+Set-Location frontend; npm run lint; npm run build
+
+# Docker Compose validation & image build (from repo root)
 docker compose config --quiet
 docker compose --profile control-plane build control-plane worker
 ```

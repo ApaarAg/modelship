@@ -105,9 +105,9 @@ Tables managed explicitly via Alembic (`alembic.ini`, `migrations/versions/0001_
 
 ## 9. Docker & Compose Serving Setup
 
-- **[`Dockerfile`](../Dockerfile):** Multi-stage `python:3.12-slim` image installing [`requirements-serve.txt`](../requirements-serve.txt) and `pip install --no-deps .` (so PyTorch, torchvision, MLflow, and DVC never enter the runtime image), running as non-root `USER modelship`, exposing port `8000`, and running `HEALTHCHECK`.
+- **[`Dockerfile`](../backend/Dockerfile):** Multi-stage `python:3.12-slim` image installing [`requirements-serve.txt`](../backend/requirements-serve.txt) and `pip install --no-deps .` (so PyTorch, torchvision, MLflow, and DVC never enter the runtime image), running as non-root `USER modelship`, exposing port `8000`, and running `HEALTHCHECK`.
 - **[`docker-compose.yml`](../docker-compose.yml):** Defines `postgres` (`postgres:16-alpine` with named volume `modelship_pgdata` and `pg_isready` healthcheck) and `api` (mounting a verified deployment package read-only at `/app/package:ro`).
-- **[`.env.serve.example`](../.env.serve.example):** Documents serving runtime and local PostgreSQL development environment variables without real secrets.
+- **[`.env.serve.example`](../backend/.env.serve.example):** Documents serving runtime and local PostgreSQL development environment variables without real secrets.
 
 ### Key `MODELSHIP_SERVE_*` Environment Variables
 

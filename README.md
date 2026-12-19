@@ -26,6 +26,7 @@ ModelShip is designed for user-supplied PyTorch models and datasets rather than 
 | Layer | Technologies |
 | :--- | :--- |
 | **Backend & API** | Python 3.12, FastAPI, Pydantic v2, Pydantic Settings, Uvicorn, Typer CLI |
+| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS, TanStack Query, Recharts |
 | **ML & Inference** | PyTorch, Safetensors, MLflow 3, ONNX, ONNX Runtime, Pillow, NumPy |
 | **Database & Migrations** | PostgreSQL 16, SQLAlchemy 2.x, Alembic (`0001`–`0007`), Psycopg 3 |
 | **Security** | Ed25519 (`cryptography`), HS256 JWT (`PyJWT`), Salted Scrypt, PostgreSQL advisory locks |
@@ -38,7 +39,7 @@ ModelShip is designed for user-supplied PyTorch models and datasets rather than 
 
 ```mermaid
 flowchart LR
-    UI["External UI / HTTP Clients"] -->|HTTP /v1/*| CP["Control Plane API<br/>(FastAPI :8001)"]
+    UI["React + TypeScript Console<br/>(frontend/)"] -->|HTTP /v1/*| CP["Control Plane API<br/>(FastAPI :8001)"]
     CP -->|SQLAlchemy + Alembic| PG[("PostgreSQL 16<br/>Metadata, RBAC, Jobs, Rate Limits")]
     CP -->|Read/Write| ART["Artifact Storage<br/>(.modelship/artifacts)"]
     WK["Durable Worker<br/>(mship worker run)"] -->|SKIP LOCKED + Leases| PG
@@ -50,12 +51,14 @@ flowchart LR
 
 ---
 
-## Component Responsibilities
+## Repository Structure & Responsibilities
 
-- **Control Plane (`src/modelship/control_plane/`):** Exposes authenticated REST APIs for experiments, candidates, releases, approvals, ONNX exports, deployments, monitoring, rollbacks, jobs, and audit logs. Enforces RBAC, SoD, and shared PostgreSQL rate limiting.
-- **Durable Worker (`src/modelship/control_plane/jobs/`):** Independent process (`mship worker run`) claiming queued jobs atomically from `cp_background_jobs` via `SELECT FOR UPDATE SKIP LOCKED`, renewing leases via heartbeats, recovering expired leases, and retrying transient failures.
-- **Inference Serving (`src/modelship/serve/`):** Lightweight, PyTorch-free FastAPI + ONNX Runtime service (`/health/live`, `/health/ready`, `/v1/model`, `/v1/predict`, `/metrics`) with image decompression-bomb guards and `serve_unrecorded` / `fail_closed` persistence modes.
-- **CLI & SDK (`src/modelship/cli/`, `src/modelship/sdk.py`):** Typer CLI (`mship`) and Python SDK for training, evaluation, signing, export, deployment, monitoring, and worker execution.
+- **`backend/`:** Python package (`src/modelship/`), Alembic migrations (`migrations/`), tests (`tests/`), Dockerfiles (`Dockerfile`, `Dockerfile.control_plane`), and Prometheus/Grafana provisioning (`monitoring/`).
+  - **Control Plane (`backend/src/modelship/control_plane/`):** Authenticated FastAPI governance/orchestration server (`:8001`).
+  - **Durable Worker (`backend/src/modelship/control_plane/jobs/`):** Independent `mship worker run` process using PostgreSQL `SKIP LOCKED`.
+  - **Inference Serving (`backend/src/modelship/serve/`):** Lightweight, PyTorch-free ONNX Runtime server (`:8000`).
+- **`frontend/`:** React + TypeScript + Vite console connecting to the Control Plane over `/v1/*` and `/health/*`.
+- **`docs/`:** System architecture, data flow, scalability, failure recovery, security, API reference, testing, troubleshooting, and ADRs.
 
 ---
 
@@ -80,6 +83,8 @@ docker compose --profile monitoring up -d
 ### 2. Native Development Setup (Windows PowerShell)
 
 ```powershell
+# Backend (from backend/)
+Set-Location backend
 uv venv --python 3.12
 .\.venv\Scripts\Activate.ps1
 uv pip install -e ".[dev]"
@@ -87,6 +92,11 @@ uv pip install -e ".[dev]"
 # Verify CLI & environment
 mship --help
 mship doctor
+
+# Frontend (from frontend/)
+Set-Location ..\frontend
+npm install
+npm run dev
 ```
 
 Copy `.env.example` to `.env` and configure `MODELSHIP_CP_*` and `MODELSHIP_SERVE_*` variables. Production environments (`MODELSHIP_CP_ENVIRONMENT=production`, `MODELSHIP_SERVE_ENVIRONMENT=production`) fail closed if strong JWT secrets, monitoring tokens, signature verification, or non-placeholder database credentials are missing.
@@ -96,18 +106,24 @@ Copy `.env.example` to `.env` and configure `MODELSHIP_CP_*` and `MODELSHIP_SERV
 ## Testing & Verification Commands
 
 ```powershell
-# Full non-PostgreSQL unit & API suite (271 tests)
-.venv\Scripts\python.exe -m pytest -q -m "not postgres"
+# Backend tests (from backend/)
+Set-Location backend
+..\.venv\Scripts\python.exe -m pytest -q -m "not postgres"
 
-# PostgreSQL 16 integration suite (9 tests; fails if DB is unavailable)
+# PostgreSQL 16 integration suite (fails if DB is unavailable)
 $env:MODELSHIP_REQUIRE_POSTGRES = "1"
 $env:MODELSHIP_TEST_POSTGRES_URL = "postgresql+psycopg://modelship:<pw>@127.0.0.1:5432/modelship_test"
-.venv\Scripts\python.exe -m pytest -q -m postgres
+..\.venv\Scripts\python.exe -m pytest -q -m postgres
 
 # Lint, formatting & serving import isolation
-.venv\Scripts\python.exe -m ruff check src tests
-.venv\Scripts\python.exe -m ruff format --check src tests
-.venv\Scripts\python.exe -c "import sys, modelship.serve.app; assert not any(m in sys.modules for m in ('torch','torchvision','mlflow','scipy','jwt','modelship.control_plane'))"
+..\.venv\Scripts\python.exe -m ruff check src tests
+..\.venv\Scripts\python.exe -m ruff format --check src tests
+..\.venv\Scripts\python.exe -c "import sys, modelship.serve.app; assert not any(m in sys.modules for m in ('torch','torchvision','mlflow','scipy','jwt','modelship.control_plane'))"
+
+# Frontend TypeScript & Vite build (from frontend/)
+Set-Location ..\frontend
+npm run lint
+npm run build
 ```
 
 ---
