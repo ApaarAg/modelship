@@ -3,6 +3,7 @@ import { useState, type FormEvent } from "react";
 import { RefreshCw, RotateCcw } from "lucide-react";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
 import { SECTION_LABELS } from "@/services/openapi-discovery";
+import { validateHttpBaseUrl } from "@/services/api-config";
 import {
   ApiErrorBanner,
   PageHeader,
@@ -29,15 +30,24 @@ export const SettingsPage = () => {
   const [openApiInput, setOpenApiInput] = useState(config.openApiPath);
   const [healthInput, setHealthInput] = useState(config.healthPath);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [urlError, setUrlError] = useState<string | null>(null);
 
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
+    const validation = validateHttpBaseUrl(baseUrlInput);
+    if (!validation.valid) {
+      setUrlError(validation.error ?? "Enter a valid http:// or https:// API Base URL.");
+      setSavedNotice(null);
+      return;
+    }
+    setUrlError(null);
     const updated = {
-      baseUrl: baseUrlInput.trim(),
+      baseUrl: validation.normalized,
       openApiPath: openApiInput.trim() || "/openapi.json",
       healthPath: healthInput.trim() || "/health",
     };
     updateConfig(updated);
+    setBaseUrlInput(updated.baseUrl);
     setSavedNotice(
       updated.baseUrl
         ? `Control Plane target updated to ${updated.baseUrl}. Probing /openapi.json and health endpoint.`
@@ -50,6 +60,7 @@ export const SettingsPage = () => {
     setBaseUrlInput("");
     setOpenApiInput("/openapi.json");
     setHealthInput("/health");
+    setUrlError(null);
     setSavedNotice("Cleared stored Control Plane settings and local session.");
   };
 
@@ -106,10 +117,19 @@ export const SettingsPage = () => {
               id="settings-base-url"
               type="url"
               value={baseUrlInput}
-              onChange={(e) => setBaseUrlInput(e.target.value)}
+              onChange={(e) => {
+                setBaseUrlInput(e.target.value);
+                if (urlError) setUrlError(null);
+              }}
               placeholder="http://localhost:8000"
+              aria-invalid={Boolean(urlError)}
               className="h-[42px] w-full border border-solid border-white/16 bg-[#141414] px-3 font-geist-mono text-[13px] text-white placeholder:text-white/35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
             />
+            {urlError && (
+              <p role="alert" className="font-geist text-[12px] text-[#FCA5A5]">
+                {urlError}
+              </p>
+            )}
           </div>
 
           <div className="grid grid-cols-1 gap-4 ipad:grid-cols-2">

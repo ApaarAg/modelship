@@ -1,8 +1,19 @@
 /* eslint-disable */
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { AlertTriangle, ArrowUpRight, CheckCircle2, Info, Search, Settings, ShieldAlert, X } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Info,
+  Search,
+  Settings,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import { dispatchConsoleOpticalPulse } from "@/components/console/ConsoleTransitionLayer";
 import type { ApiClientError } from "@/services/api-client";
 
@@ -225,13 +236,23 @@ export function ConsoleDataTable<T>({
   cliHint?: string;
 }) {
   const [query, setQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const pageSize = 25;
   const trimmed = query.trim().toLowerCase();
-  const filtered =
-    trimmed && filterFn
-      ? rows.filter((r) => filterFn(r, trimmed))
-      : trimmed
-        ? rows.filter((r) => JSON.stringify(r).toLowerCase().includes(trimmed))
-        : rows;
+
+  const filtered = useMemo(() => {
+    if (!trimmed) return rows;
+    if (filterFn) return rows.filter((r) => filterFn(r, trimmed));
+    return rows.filter((r) => JSON.stringify(r).toLowerCase().includes(trimmed));
+  }, [rows, trimmed, filterFn]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const pageRows = useMemo(() => {
+    if (filtered.length <= pageSize) return filtered;
+    const start = (currentPage - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, currentPage]);
 
   if (rows.length === 0) {
     return (
@@ -254,14 +275,18 @@ export function ConsoleDataTable<T>({
           <input
             type="search"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setPage(1);
+            }}
             placeholder={searchPlaceholder}
             aria-label={searchPlaceholder}
             className="h-[40px] w-full border border-solid border-white/16 bg-[#171717] pr-3 pl-9 font-geist text-[13px] text-white placeholder:text-white/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
           />
         </div>
         <span className="font-geist-mono text-[12px] tabular-nums text-white/50">
-          Showing {filtered.length} of {rows.length}
+          Showing {pageRows.length} of {filtered.length}
+          {filtered.length !== rows.length ? ` (filtered from ${rows.length})` : ""}
         </span>
       </div>
 
@@ -282,7 +307,7 @@ export function ConsoleDataTable<T>({
             </tr>
           </thead>
           <tbody className="divide-y divide-white/10">
-            {filtered.length === 0 ? (
+            {pageRows.length === 0 ? (
               <tr>
                 <td
                   colSpan={columns.length}
@@ -292,13 +317,24 @@ export function ConsoleDataTable<T>({
                 </td>
               </tr>
             ) : (
-              filtered.map((row, idx) => (
+              pageRows.map((row, idx) => (
                 <tr
-                  key={getRowKey(row, idx)}
+                  key={getRowKey(row, (currentPage - 1) * pageSize + idx)}
                   onClick={onSelectRow ? () => onSelectRow(row) : undefined}
+                  tabIndex={onSelectRow ? 0 : undefined}
+                  onKeyDown={
+                    onSelectRow
+                      ? (e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            onSelectRow(row);
+                          }
+                        }
+                      : undefined
+                  }
                   className={`h-[44px] transition-colors duration-100 ${
                     onSelectRow
-                      ? "cursor-pointer hover:bg-white/[0.04]"
+                      ? "cursor-pointer hover:bg-white/[0.04] focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-cyan-400"
                       : "hover:bg-white/[0.02]"
                   }`}
                 >
@@ -318,6 +354,36 @@ export function ConsoleDataTable<T>({
           </tbody>
         </table>
       </div>
+
+      {totalPages > 1 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border border-solid border-white/14 bg-[#161616] px-4 py-2.5">
+          <span className="font-geist-mono text-[12px] tabular-nums text-white/55">
+            Page {currentPage} of {totalPages}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={currentPage <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              aria-label="Previous page"
+              className="inline-flex h-8 cursor-pointer items-center gap-1 border border-solid border-white/18 px-2.5 font-geist text-[12px] text-white/80 hover:border-cyan-400/50 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <ChevronLeft className="size-3.5" aria-hidden="true" />
+              <span>Prev</span>
+            </button>
+            <button
+              type="button"
+              disabled={currentPage >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              aria-label="Next page"
+              className="inline-flex h-8 cursor-pointer items-center gap-1 border border-solid border-white/18 px-2.5 font-geist text-[12px] text-white/80 hover:border-cyan-400/50 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <span>Next</span>
+              <ChevronRight className="size-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -355,15 +421,23 @@ export const ConfirmActionDialog = ({
   onCancel: () => void;
 }) => {
   const reducedMotion = useReducedMotion();
+  const titleId = useId();
+  const openerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dispatchConsoleOpticalPulse(1, 0.5);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !pending) onCancel();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (openerRef.current && openerRef.current.isConnected) {
+        openerRef.current.focus();
+      }
+    };
   }, [open, pending, onCancel]);
 
   return (
@@ -372,7 +446,7 @@ export const ConfirmActionDialog = ({
         <motion.div
           role="dialog"
           aria-modal="true"
-          aria-labelledby="confirm-dialog-title"
+          aria-labelledby={titleId}
           initial={reducedMotion ? false : { opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -390,7 +464,7 @@ export const ConfirmActionDialog = ({
             className="w-full max-w-[460px] border border-solid border-white/22 bg-[#1c1c1c]/95 shadow-2xl backdrop-blur-md"
           >
             <div className="flex items-center justify-between border-b border-solid border-white/14 px-5 py-3.5">
-              <h2 id="confirm-dialog-title" className="font-gemunu text-[22px] font-medium text-white">
+              <h2 id={titleId} className="font-gemunu text-[22px] font-medium text-white">
                 {title}
               </h2>
               <button

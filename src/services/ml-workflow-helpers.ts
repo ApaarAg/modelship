@@ -230,6 +230,37 @@ export const flattenParameters = (raw: unknown): Record<string, string> => {
 };
 
 /**
+ * Returns true for evaluation metrics where lower numeric values indicate better performance.
+ */
+export const isLowerBetterMetric = (metricName: string): boolean => {
+  const leaf = metricName.toLowerCase().split(".").pop() ?? metricName.toLowerCase();
+  const tokens = leaf.split(/[\s_-]+/).filter(Boolean);
+  return tokens.some((t) =>
+    [
+      "loss",
+      "error",
+      "err",
+      "mae",
+      "mse",
+      "rmse",
+      "mape",
+      "smape",
+      "logloss",
+      "perplexity",
+      "latency",
+      "duration",
+      "fpr",
+      "fnr",
+      "drift",
+      "psi",
+      "brier",
+      "wer",
+      "cer",
+    ].includes(t),
+  );
+};
+
+/**
  * Compares multiple runs cleanly:
  * - Never substitutes 0 for missing metrics (uses undefined so charts skip missing bars/lines cleanly).
  * - Flags configuration parameter differences accurately across selected runs.

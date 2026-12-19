@@ -34,7 +34,7 @@ const extractArrayField = (source: unknown, ...keys: string[]): GenericRecord[] 
 
 export const ModelDetailPage = () => {
   const { modelId } = useParams<{ modelId: string }>();
-  const decodedId = modelId ? decodeURIComponent(modelId) : "";
+  const decodedId = modelId ?? "";
   const { config, capabilities, pushNotice } = useConsoleEnvironment();
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
@@ -408,6 +408,7 @@ export const ModelDetailPage = () => {
                         art.name,
                         undefined,
                         typeof art.raw.download_url === "string" ? art.raw.download_url : undefined,
+                        { refreshPath: capabilities.auth.refresh?.path },
                       );
                       pushNotice({ kind: "success", title: "Artifact downloaded", detail: art.name });
                     } catch (err) {

@@ -202,8 +202,19 @@ export const ModelsPage = () => {
                       return (
                         <tr
                           key={`${modelId}-${idx}`}
+                          tabIndex={detailHref ? 0 : undefined}
                           onClick={detailHref ? () => navigate(detailHref) : undefined}
-                          className={`h-[46px] transition-colors ${
+                          onKeyDown={
+                            detailHref
+                              ? (e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    navigate(detailHref);
+                                  }
+                                }
+                              : undefined
+                          }
+                          className={`h-[46px] transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:-outline-offset-2 ${
                             detailHref
                               ? "cursor-pointer hover:bg-cyan-500/[0.04]"
                               : "hover:bg-white/[0.02]"

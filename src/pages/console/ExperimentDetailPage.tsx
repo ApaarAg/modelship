@@ -33,7 +33,7 @@ import type { GenericRecord } from "@/types/console";
 
 export const ExperimentDetailPage = () => {
   const { experimentId } = useParams<{ experimentId: string }>();
-  const decodedId = experimentId ? decodeURIComponent(experimentId) : "";
+  const decodedId = experimentId ?? "";
   const { config, capabilities, pushNotice } = useConsoleEnvironment();
 
   const detailOp = capabilities.bindings.experiments.detail;
@@ -402,6 +402,7 @@ export const ExperimentDetailPage = () => {
                         art.name,
                         undefined,
                         typeof art.raw.download_url === "string" ? art.raw.download_url : undefined,
+                        { refreshPath: capabilities.auth.refresh?.path },
                       );
                       pushNotice({
                         kind: "success",

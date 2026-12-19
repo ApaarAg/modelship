@@ -8,42 +8,194 @@ import type {
 } from "../types/console";
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
+const MAX_SCHEMA_DEPTH = 16;
+
+const unescapeJsonPointer = (token: string): string =>
+  token.replace(/~1/g, "/").replace(/~0/g, "~");
+
+const isNullOnlySchema = (schema: unknown): boolean => {
+  if (!schema || typeof schema !== "object") return false;
+  const s = schema as Record<string, unknown>;
+  if (s.type === "null") return true;
+  if (Array.isArray(s.type) && s.type.length === 1 && s.type[0] === "null") return true;
+  return false;
+};
+
+const mergeAllOfSchemas = (
+  branches: Array<Record<string, unknown>>,
+): Record<string, unknown> => {
+  const mergedProperties: Record<string, unknown> = {};
+  const requiredSet = new Set<string>();
+  let hasProperties = false;
+  let mergedType: unknown;
+  const extras: Record<string, unknown> = {};
+
+  for (const branch of branches) {
+    if (branch.properties && typeof branch.properties === "object" && !Array.isArray(branch.properties)) {
+      hasProperties = true;
+      for (const [k, v] of Object.entries(branch.properties as Record<string, unknown>)) {
+        mergedProperties[k] = v;
+      }
+    }
+    if (Array.isArray(branch.required)) {
+      for (const r of branch.required) {
+        if (typeof r === "string") requiredSet.add(r);
+      }
+    }
+    if (branch.type !== undefined && mergedType === undefined) {
+      mergedType = branch.type;
+    }
+    for (const [k, v] of Object.entries(branch)) {
+      if (k !== "properties" && k !== "required" && k !== "type" && k !== "allOf" && extras[k] === undefined) {
+        extras[k] = v;
+      }
+    }
+  }
+
+  const out: Record<string, unknown> = { ...extras };
+  if (mergedType !== undefined) {
+    out.type = mergedType;
+  } else if (hasProperties) {
+    out.type = "object";
+  }
+  if (hasProperties) {
+    out.properties = mergedProperties;
+  }
+  if (requiredSet.size > 0) {
+    out.required = Array.from(requiredSet);
+  }
+  return out;
+};
 
 const resolveRef = (
   node: unknown,
   schemas: Record<string, Record<string, unknown>> | undefined,
   seen = new Set<string>(),
+  depth = 0,
 ): Record<string, unknown> | undefined => {
-  if (!node || typeof node !== "object") return undefined;
+  if (!node || typeof node !== "object" || Array.isArray(node)) return undefined;
+  if (depth > MAX_SCHEMA_DEPTH) return node as Record<string, unknown>;
+
   const obj = node as Record<string, unknown>;
+  let base: Record<string, unknown> = obj;
+
   if (typeof obj.$ref === "string" && schemas) {
-    const refName = obj.$ref.replace(/^#\/components\/schemas\//, "");
-    if (seen.has(refName)) return { type: "object", title: refName };
-    const target = schemas[refName];
-    if (target) {
-      seen.add(refName);
-      return resolveRef(target, schemas, seen);
+    const prefix = "#/components/schemas/";
+    if (obj.$ref.startsWith(prefix)) {
+      const refName = unescapeJsonPointer(obj.$ref.slice(prefix.length));
+      if (seen.has(refName)) {
+        const { $ref: _ignored, ...siblings } = obj;
+        return { type: "object", title: refName, ...siblings };
+      }
+      const target = schemas[refName];
+      if (target) {
+        const nextSeen = new Set(seen);
+        nextSeen.add(refName);
+        const resolvedTarget = resolveRef(target, schemas, nextSeen, depth + 1) ?? { type: "object" };
+        // OpenAPI 3.1 allows sibling keywords alongside $ref
+        const { $ref: _ignored, ...siblings } = obj;
+        if (Object.keys(siblings).length > 0) {
+          base = { ...resolvedTarget, ...siblings };
+        } else {
+          base = resolvedTarget;
+        }
+      }
     }
   }
 
-  if (obj.properties && typeof obj.properties === "object") {
+  const result: Record<string, unknown> = { ...base };
+
+  if (Array.isArray(base.allOf)) {
+    const resolvedAllOf = base.allOf
+      .map((entry) => resolveRef(entry, schemas, new Set(seen), depth + 1))
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry));
+    result.allOf = resolvedAllOf;
+    const merged = mergeAllOfSchemas(resolvedAllOf);
+    // Preserve outer properties / required overriding merged allOf base fields
+    if (merged.type !== undefined && result.type === undefined) {
+      result.type = merged.type;
+    }
+    if (merged.properties && typeof merged.properties === "object") {
+      const outerProps =
+        base.properties && typeof base.properties === "object" && !Array.isArray(base.properties)
+          ? (base.properties as Record<string, unknown>)
+          : {};
+      result.properties = { ...(merged.properties as Record<string, unknown>), ...outerProps };
+    }
+    if (Array.isArray(merged.required)) {
+      const outerReq = Array.isArray(base.required)
+        ? base.required.filter((r): r is string => typeof r === "string")
+        : [];
+      result.required = Array.from(new Set([...(merged.required as string[]), ...outerReq]));
+    }
+  }
+
+  for (const combiner of ["oneOf", "anyOf"] as const) {
+    if (Array.isArray(base[combiner])) {
+      const resolvedBranches = (base[combiner] as unknown[])
+        .map((entry) => resolveRef(entry, schemas, new Set(seen), depth + 1))
+        .filter((entry): entry is Record<string, unknown> => Boolean(entry));
+      result[combiner] = resolvedBranches;
+
+      const nonNullBranches = resolvedBranches.filter((b) => !isNullOnlySchema(b));
+      const hasNullBranch = nonNullBranches.length < resolvedBranches.length;
+      if (hasNullBranch && nonNullBranches.length === 1) {
+        const single = nonNullBranches[0];
+        if (result.type === undefined && single.type !== undefined) result.type = single.type;
+        if (result.format === undefined && single.format !== undefined) result.format = single.format;
+        if (result.enum === undefined && single.enum !== undefined) result.enum = single.enum;
+        if (result.properties === undefined && single.properties !== undefined) {
+          result.properties = single.properties;
+        }
+        if (result.required === undefined && single.required !== undefined) {
+          result.required = single.required;
+        }
+        if (result.items === undefined && single.items !== undefined) {
+          result.items = single.items;
+        }
+        if (result.additionalProperties === undefined && single.additionalProperties !== undefined) {
+          result.additionalProperties = single.additionalProperties;
+        }
+        result.nullable = true;
+      }
+    }
+  }
+
+  if (result.properties && typeof result.properties === "object" && !Array.isArray(result.properties)) {
     const resolvedProps: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj.properties as Record<string, unknown>)) {
-      resolvedProps[k] = resolveRef(v, schemas, new Set(seen)) ?? v;
+    for (const [k, v] of Object.entries(result.properties as Record<string, unknown>)) {
+      resolvedProps[k] = resolveRef(v, schemas, new Set(seen), depth + 1) ?? v;
     }
-    return { ...obj, properties: resolvedProps };
+    result.properties = resolvedProps;
   }
 
-  if (obj.items) {
-    return { ...obj, items: resolveRef(obj.items, schemas, new Set(seen)) ?? obj.items };
+  if (result.items && typeof result.items === "object" && !Array.isArray(result.items)) {
+    result.items = resolveRef(result.items, schemas, new Set(seen), depth + 1) ?? result.items;
   }
 
-  return obj;
+  if (Array.isArray(result.prefixItems)) {
+    result.prefixItems = result.prefixItems.map(
+      (entry) => resolveRef(entry, schemas, new Set(seen), depth + 1) ?? entry,
+    );
+  }
+
+  if (
+    result.additionalProperties &&
+    typeof result.additionalProperties === "object" &&
+    !Array.isArray(result.additionalProperties)
+  ) {
+    result.additionalProperties =
+      resolveRef(result.additionalProperties, schemas, new Set(seen), depth + 1) ??
+      result.additionalProperties;
+  }
+
+  return result;
 };
 
 export const parseOpenApiDocument = (doc: OpenApiDocument | null | undefined): OpenApiOperation[] => {
   if (!doc || !doc.paths || typeof doc.paths !== "object") return [];
   const schemas = doc.components?.schemas;
+  const rootSecurity = Array.isArray(doc.security) ? doc.security : undefined;
   const ops: OpenApiOperation[] = [];
 
   for (const [path, methodsObj] of Object.entries(doc.paths)) {
@@ -107,8 +259,9 @@ export const parseOpenApiDocument = (doc: OpenApiDocument | null | undefined): O
         }
       }
 
-      const security = op.security;
-      const requiresAuth = Array.isArray(security) ? security.length > 0 : false;
+      // OpenAPI 3.x: operation.security overrides root doc.security; empty array [] opts out explicitly
+      const effectiveSecurity = Array.isArray(op.security) ? op.security : rootSecurity;
+      const requiresAuth = Array.isArray(effectiveSecurity) ? effectiveSecurity.length > 0 : false;
 
       ops.push({
         id: `${upper}:${path}`,
@@ -139,7 +292,9 @@ const pickCollectionBinding = (
   actionHints: string[],
 ): CapabilityBinding => {
   const seg = resourceSegment.toLowerCase();
-  const matching = ops.filter((op) => op.path.toLowerCase().includes(`/${seg}`));
+  const escapedSeg = seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const segmentRe = new RegExp(`/${escapedSeg}(?:/|$)`, "i");
+  const matching = ops.filter((op) => segmentRe.test(op.path));
 
   const list = matching.find(
     (op) =>
@@ -147,7 +302,6 @@ const pickCollectionBinding = (
       (op.path.toLowerCase().endsWith(`/${seg}`) || op.path.toLowerCase().endsWith(`/${seg}/`)),
   );
 
-  const escapedSeg = seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const detailRe = new RegExp(`/${escapedSeg}/\\{[^}]+\\}/?$`, "i");
   const detail = matching.find((op) => op.method === "GET" && detailRe.test(op.path));
 
@@ -189,11 +343,13 @@ export const discoverCapabilities = (
         models: unavailable,
         candidates: unavailable,
         releases: unavailable,
+        exports: unavailable,
         deployments: unavailable,
         rollbacks: unavailable,
         predictions: unavailable,
         monitoring: unavailable,
         alerts: unavailable,
+        jobs: unavailable,
         playground: unavailable,
         "api-docs": unavailable,
         access: unavailable,
@@ -207,12 +363,15 @@ export const discoverCapabilities = (
         artifacts: emptyBinding(),
         evaluations: emptyBinding(),
         releases: emptyBinding(),
+        exports: emptyBinding(),
         promotions: emptyBinding(),
         deployments: emptyBinding(),
         rollbacks: emptyBinding(),
         predictions: emptyBinding(),
         monitoring: emptyBinding(),
         alerts: emptyBinding(),
+        jobs: emptyBinding(),
+        audit: emptyBinding(),
         access: emptyBinding(),
       },
     };
@@ -243,11 +402,27 @@ export const discoverCapabilities = (
       /\/environments(\/|$)/.test(op.path.toLowerCase()),
   );
 
+  const securitySchemesObj = doc.components?.securitySchemes ?? {};
+  const securitySchemeNames = Object.keys(securitySchemesObj);
+  const usesCookies = Object.values(securitySchemesObj).some(
+    (scheme) =>
+      scheme &&
+      typeof scheme === "object" &&
+      String(scheme.in ?? "").toLowerCase() === "cookie",
+  );
+  const requiresAnyAuth =
+    securitySchemeNames.length > 0 ||
+    (Array.isArray(doc.security) && doc.security.length > 0) ||
+    operations.some((op) => op.requiresAuth);
+
   const auth = {
     login: findOp("POST", "/auth/login", "/auth/token", "/login", "/token"),
     refresh: findOp("POST", "/auth/refresh", "/refresh"),
     logout: findOp("POST", "/auth/logout", "/logout"),
     me: findOp("GET", "/auth/me", "/users/me", "/me"),
+    usesCookies,
+    requiresAnyAuth,
+    securitySchemes: securitySchemeNames.length > 0 ? securitySchemeNames : undefined,
   };
 
   const experiments = pickCollectionBinding(operations, "experiments", [
@@ -285,14 +460,48 @@ export const discoverCapabilities = (
   ]);
   const artifacts = pickCollectionBinding(operations, "artifacts", ["download", "content", "metadata"]);
   const evaluations = pickCollectionBinding(operations, "evaluations", ["status", "report", "cancel"]);
-  const jobs = pickCollectionBinding(operations, "jobs", ["status"]);
-  const releases = pickCollectionBinding(operations, "releases", ["sign", "verify", "promote", "revoke", "rollback", "receipt"]);
-  const promotions = pickCollectionBinding(operations, "promotions", ["approve", "authorize", "history"]);
+  const jobs = pickCollectionBinding(operations, "jobs", ["status", "retry", "cancel", "logs", "history", "errors"]);
+  const exportsBinding = pickCollectionBinding(operations, "exports", ["onnx", "download", "content", "status", "retry", "artifacts"]);
+  const releases = pickCollectionBinding(operations, "releases", ["sign", "verify", "promote", "revoke", "rollback", "receipt", "export", "approve"]);
+  const promotions = pickCollectionBinding(operations, "promotions", ["approve", "authorize", "history", "reject"]);
   const deployments = pickCollectionBinding(operations, "deployments", ["package", "packages", "start", "stop", "health", "rollback", "predict", "records"]);
-  const rollbacks = pickCollectionBinding(operations, "rollbacks", ["execute", "verify", "history"]);
+  const rollbacks = pickCollectionBinding(operations, "rollbacks", ["execute", "authorize", "approve", "verify", "history"]);
   const predictions = pickCollectionBinding(operations, "predictions", ["predict", "infer"]);
   const monitoring = pickCollectionBinding(operations, "monitoring", ["metrics", "drift", "performance", "health"]);
   const alerts = pickCollectionBinding(operations, "alerts", ["acknowledge", "resolve", "dismiss"]);
+  const audit = pickCollectionBinding(operations, "audit", ["logs", "events", "history", "export"]);
+  if (!audit.list) {
+    const auditLogs = pickCollectionBinding(operations, "audit-logs", ["events", "history"]);
+    const auditLogsSnake = pickCollectionBinding(operations, "audit_logs", ["events", "history"]);
+    const resolvedAudit = auditLogs.list || auditLogs.detail ? auditLogs : auditLogsSnake;
+    if (resolvedAudit.list) audit.list = resolvedAudit.list;
+    if (resolvedAudit.detail && !audit.detail) audit.detail = resolvedAudit.detail;
+  }
+  if (!exportsBinding.actions.onnx) {
+    const onnxOp = operations.find(
+      (op) =>
+        (op.method === "POST" || op.method === "GET") &&
+        /\/onnx(\/|$)/i.test(op.path),
+    );
+    if (onnxOp) {
+      exportsBinding.actions.onnx = onnxOp;
+      if (onnxOp.method === "GET" && !hasPathParam(onnxOp.path) && !exportsBinding.list) {
+        exportsBinding.list = onnxOp;
+      }
+    }
+  }
+  if (!exportsBinding.actions.create && releases.actions.export) {
+    exportsBinding.actions.create = releases.actions.export;
+  }
+  if (!jobs.list && evaluations.list) {
+    jobs.list = evaluations.list;
+  }
+  if (!jobs.actions.retry) {
+    const retryOp = operations.find(
+      (op) => op.method === "POST" && /\/(jobs|tasks|evaluations)\/\{[^}]+\}\/retry\/?$/i.test(op.path),
+    );
+    if (retryOp) jobs.actions.retry = retryOp;
+  }
   const access = pickCollectionBinding(operations, "users", ["roles", "permissions", "tokens"]);
 
   // Refine nested experiment runs / standalone runs / compare / artifact download / evaluation job polling
@@ -406,6 +615,15 @@ export const discoverCapabilities = (
       models: checkSupported(Boolean(models.list), "expected GET /models"),
       candidates: checkSupported(Boolean(candidates.list), "expected GET /candidates"),
       releases: checkSupported(Boolean(releases.list), "expected GET /releases"),
+      exports: checkSupported(
+        Boolean(
+          exportsBinding.list ||
+            exportsBinding.actions.create ||
+            exportsBinding.actions.onnx ||
+            releases.actions.export,
+        ),
+        "expected /exports, /onnx, or /releases/{id}/export",
+      ),
       deployments: checkSupported(Boolean(deployments.list), "expected GET /deployments"),
       rollbacks: checkSupported(
         Boolean(
@@ -426,14 +644,18 @@ export const discoverCapabilities = (
         "expected /monitoring, /metrics, or /drift",
       ),
       alerts: checkSupported(Boolean(alerts.list), "expected GET /alerts"),
+      jobs: checkSupported(
+        Boolean(jobs.list || jobs.detail || evaluations.list || evaluations.detail),
+        "expected /jobs or /evaluations endpoints",
+      ),
       playground: checkSupported(
         Boolean(deployments.list && (predictions.actions.predict || deployments.actions.predict)),
         "expected /deployments and prediction endpoint",
       ),
       "api-docs": checkSupported(operations.length > 0, "OpenAPI paths empty"),
       access: checkSupported(
-        Boolean(access.list || auth.me || auth.login),
-        "expected /auth/* or /users endpoints",
+        Boolean(access.list || audit.list || auth.me || auth.login),
+        "expected /auth/*, /users, or /audit endpoints",
       ),
       settings: { supported: true },
     },
@@ -445,29 +667,82 @@ export const discoverCapabilities = (
       artifacts,
       evaluations,
       releases,
+      exports: exportsBinding,
       promotions,
       deployments,
       rollbacks,
       predictions,
       monitoring,
       alerts,
+      jobs,
+      audit,
       access,
     },
   };
 };
 
+const encodeSafePathParam = (name: string, raw: string | number): string => {
+  const str = String(raw);
+  if (!str || str === "." || str === "..") {
+    throw new Error(`Invalid value for path parameter "${name}".`);
+  }
+  return encodeURIComponent(str);
+};
+
+/**
+ * Substitutes route parameters safely into an OpenAPI path template.
+ * - Multi-parameter routes require exact named values for every placeholder (never falls back to reusing another parameter).
+ * - Single-parameter routes allow a generic `{ id }` fallback when the exact parameter name is omitted.
+ * - Throws if any placeholder is missing, empty, or a traversal segment ("." / "..").
+ */
 export const fillOperationPath = (
   pathTemplate: string,
   params: Record<string, string | number>,
 ): string => {
-  let result = pathTemplate;
-  for (const [key, val] of Object.entries(params)) {
-    result = result.replace(`{${key}}`, encodeURIComponent(String(val)));
+  const placeholders = Array.from(pathTemplate.matchAll(/\{([^}]+)\}/g)).map((m) => m[1]);
+  const uniquePlaceholders = Array.from(new Set(placeholders));
+
+  if (uniquePlaceholders.length === 0) {
+    return pathTemplate;
   }
-  const firstVal = Object.values(params)[0];
-  if (firstVal !== undefined && /\{[^}]+\}/.test(result)) {
-    result = result.replace(/\{[^}]+\}/, encodeURIComponent(String(firstVal)));
+
+  const singlePlaceholder = uniquePlaceholders.length === 1;
+  const resolvedValues = new Map<string, string>();
+  const missing: string[] = [];
+
+  for (const name of uniquePlaceholders) {
+    let raw: string | number | undefined;
+    if (Object.prototype.hasOwnProperty.call(params, name)) {
+      raw = params[name];
+    } else if (singlePlaceholder && Object.prototype.hasOwnProperty.call(params, "id")) {
+      raw = params.id;
+    }
+
+    if (raw === undefined || raw === null || String(raw) === "") {
+      missing.push(name);
+      continue;
+    }
+    resolvedValues.set(name, encodeSafePathParam(name, raw));
   }
+
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing required path parameter(s) [${missing.join(", ")}] for route template ${pathTemplate}.`,
+    );
+  }
+
+  const result = pathTemplate.replace(/\{([^}]+)\}/g, (_match, name: string) => {
+    const val = resolvedValues.get(name);
+    if (val === undefined) {
+      throw new Error(`Unresolved path parameter "${name}" for route template ${pathTemplate}.`);
+    }
+    return val;
+  });
+
+  if (/\{[^}]+\}/.test(result)) {
+    throw new Error(`Unresolved path placeholders remain in route template ${pathTemplate}.`);
+  }
+
   return result;
 };
 
@@ -477,11 +752,13 @@ export const SECTION_LABELS: Record<ConsoleSectionKey, string> = {
   models: "Models",
   candidates: "Candidates",
   releases: "Releases",
+  exports: "Exports",
   deployments: "Deployments",
   rollbacks: "Rollbacks",
   predictions: "Predictions",
   monitoring: "Monitoring",
   alerts: "Alerts",
+  jobs: "Jobs",
   playground: "Playground",
   "api-docs": "API Reference",
   access: "Team & Access",

@@ -22,8 +22,8 @@ export const PlaygroundPage = () => {
     capabilities.bindings.predictions.actions.predict;
   const predictionsListOp = capabilities.bindings.predictions.list;
 
-  const deploymentsQ = useBackendCollection("playground-deployments", deploymentsOp);
-  const predictionsQ = useBackendCollection("playground-predictions", predictionsListOp);
+  const deploymentsQ = useBackendCollection("deployments", deploymentsOp);
+  const predictionsQ = useBackendCollection("predictions", predictionsListOp);
 
   const deployments = deploymentsQ.data?.items ?? [];
   const [selectedDeploymentId, setSelectedDeploymentId] = useState<string>("");

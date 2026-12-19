@@ -1,5 +1,7 @@
 /* eslint-disable */
 import { useState } from "react";
+import { Link } from "react-router-dom";
+import { ArrowUpRight } from "lucide-react";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
 import {
   formatTimestamp,
@@ -34,10 +36,14 @@ export const DeploymentsPage = () => {
   const rollbackOp = capabilities.bindings.deployments.actions.rollback;
 
   const listQuery = useBackendCollection("deployments", listOp);
-  const actionMutation = useBackendAction(["deployments", "overview-deployments"]);
+  const actionMutation = useBackendAction(
+    ["deployments"],
+    ["deployment-detail", "deployment-health"],
+  );
   const [selected, setSelected] = useState<GenericRecord | null>(null);
   const [packageBody, setPackageBody] = useState('{\n  "release_id": "",\n  "environment": "staging"\n}');
   const [packageOpen, setPackageOpen] = useState(false);
+  const [packageParseError, setPackageParseError] = useState<string | null>(null);
 
   const [pendingAction, setPendingAction] = useState<{
     op: OpenApiOperation;
@@ -95,23 +101,42 @@ export const DeploymentsPage = () => {
               </h2>
               <textarea
                 value={packageBody}
-                onChange={(e) => setPackageBody(e.target.value)}
+                onChange={(e) => {
+                  setPackageBody(e.target.value);
+                  if (packageParseError) setPackageParseError(null);
+                }}
                 rows={4}
                 aria-label="Deployment package JSON payload"
                 className="w-full border border-solid border-white/16 bg-[#141414] p-3 font-geist-mono text-[12.5px] text-white"
               />
+              {packageParseError && (
+                <p role="alert" className="font-geist text-[12px] text-[#FCA5A5]">
+                  {packageParseError}
+                </p>
+              )}
               <ApiErrorBanner error={actionMutation.error} />
               <button
                 type="button"
                 disabled={actionMutation.isPending}
                 onClick={async () => {
-                  const parsed = JSON.parse(packageBody);
-                  await actionMutation.mutateAsync({
-                    op: packageOp,
-                    body: parsed,
-                    actionLabel: "Create deployment package",
-                  });
-                  setPackageOpen(false);
+                  let parsed: unknown;
+                  try {
+                    parsed = JSON.parse(packageBody);
+                  } catch {
+                    setPackageParseError("Deployment package payload must be valid JSON.");
+                    return;
+                  }
+                  setPackageParseError(null);
+                  try {
+                    await actionMutation.mutateAsync({
+                      op: packageOp,
+                      body: parsed,
+                      actionLabel: "Create deployment package",
+                    });
+                    setPackageOpen(false);
+                  } catch {
+                    // Surfaced via actionMutation.error banner
+                  }
                 }}
                 className="inline-flex h-[40px] cursor-pointer items-center justify-center border border-solid border-[#d9d9d9] bg-[#d9d9d9] px-4 font-geist text-[13px] font-medium text-[#232323] disabled:opacity-50"
               >
@@ -174,7 +199,7 @@ export const DeploymentsPage = () => {
             />
           )}
 
-          {activeDetail && selectedId && (
+          {activeDetail && selectedId && selectedId !== "—" && (
             <div className="space-y-4 border border-solid border-white/22 bg-[#1a1a1a] p-5">
               <div className="flex flex-col gap-3 border-b border-solid border-white/14 pb-4 desktop-sm:flex-row desktop-sm:items-center desktop-sm:justify-between">
                 <div>
@@ -250,6 +275,20 @@ export const DeploymentsPage = () => {
                     </button>
                   )}
 
+                  <Link
+                    to="/console/playground"
+                    className="inline-flex h-[40px] items-center gap-1 border border-solid border-cyan-400/50 bg-cyan-500/[0.1] px-3 font-geist text-[12.5px] text-cyan-100 hover:bg-cyan-500/[0.18] whitespace-nowrap"
+                  >
+                    <span>Playground</span>
+                    <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                  </Link>
+                  <Link
+                    to="/console/monitoring"
+                    className="inline-flex h-[40px] items-center gap-1 border border-solid border-white/20 px-3 font-geist text-[12.5px] text-white/80 hover:border-cyan-400/50 whitespace-nowrap"
+                  >
+                    <span>Monitoring</span>
+                    <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                  </Link>
                   <button
                     type="button"
                     onClick={() => setSelected(null)}
@@ -260,7 +299,7 @@ export const DeploymentsPage = () => {
                 </div>
               </div>
 
-              <ApiErrorBanner error={actionMutation.error ?? healthQuery.error} />
+              <ApiErrorBanner error={detailQuery.error ?? actionMutation.error ?? healthQuery.error} />
 
               <div className="grid grid-cols-1 gap-4 desktop-sm:grid-cols-2">
                 <JsonViewer
@@ -292,13 +331,17 @@ export const DeploymentsPage = () => {
             pending={actionMutation.isPending}
             onCancel={() => setPendingAction(null)}
             onConfirm={async () => {
-              if (!pendingAction || !selectedId) return;
-              await actionMutation.mutateAsync({
-                op: pendingAction.op,
-                pathParams: { deployment_id: selectedId, id: selectedId },
-                actionLabel: pendingAction.title,
-              });
-              setPendingAction(null);
+              if (!pendingAction || !selectedId || selectedId === "—") return;
+              try {
+                await actionMutation.mutateAsync({
+                  op: pendingAction.op,
+                  pathParams: { deployment_id: selectedId, id: selectedId },
+                  actionLabel: pendingAction.title,
+                });
+                setPendingAction(null);
+              } catch {
+                setPendingAction(null);
+              }
             }}
           />
         </>

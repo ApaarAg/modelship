@@ -9,10 +9,34 @@ export interface ApiRuntimeConfig {
   source: "env" | "storage" | "unconfigured";
 }
 
+export const validateHttpBaseUrl = (
+  raw: string,
+): { valid: boolean; normalized: string; error?: string } => {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    return { valid: true, normalized: "" };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return {
+        valid: false,
+        normalized: "",
+        error: `Unsupported URL protocol "${parsed.protocol}". Use http:// or https://.`,
+      };
+    }
+    if (!parsed.hostname) {
+      return { valid: false, normalized: "", error: "API Base URL must include a valid hostname." };
+    }
+    return { valid: true, normalized: trimmed };
+  } catch {
+    return { valid: false, normalized: "", error: "Enter a valid http:// or https:// API Base URL." };
+  }
+};
+
 export const normalizeBaseUrl = (raw: string): string => {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  return trimmed.replace(/\/+$/, "");
+  const result = validateHttpBaseUrl(raw);
+  return result.valid ? result.normalized : "";
 };
 
 export const normalizeRoutePath = (raw: string, fallback: string): string => {

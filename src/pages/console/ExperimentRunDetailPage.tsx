@@ -57,8 +57,8 @@ const computeDurationLabel = (startRaw: unknown, endRaw: unknown, explicitDurati
 
 export const ExperimentRunDetailPage = () => {
   const { experimentId, runId } = useParams<{ experimentId: string; runId: string }>();
-  const decodedExpId = experimentId ? decodeURIComponent(experimentId) : "";
-  const decodedRunId = runId ? decodeURIComponent(runId) : "";
+  const decodedExpId = experimentId ?? "";
+  const decodedRunId = runId ?? "";
 
   const { config, capabilities, pushNotice } = useConsoleEnvironment();
   const [activeTab, setActiveTab] = useState<RunTabKey>("overview");
@@ -357,6 +357,7 @@ export const ExperimentRunDetailPage = () => {
                         art.name,
                         { run_id: decodedRunId },
                         typeof art.raw.download_url === "string" ? art.raw.download_url : undefined,
+                        { refreshPath: capabilities.auth.refresh?.path },
                       );
                       pushNotice({
                         kind: "success",

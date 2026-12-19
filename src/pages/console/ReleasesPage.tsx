@@ -1,5 +1,7 @@
 /* eslint-disable */
 import { useState } from "react";
+import { Link } from "react-router-dom";
+import { ArrowUpRight } from "lucide-react";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
 import {
   formatTimestamp,
@@ -27,17 +29,20 @@ export const ReleasesPage = () => {
   const createOp = capabilities.bindings.releases.actions.create;
   const signOp = capabilities.bindings.releases.actions.sign;
   const verifyOp = capabilities.bindings.releases.actions.verify;
-  const promoteOp =
-    capabilities.bindings.releases.actions.promote ??
+  const approveOp =
+    capabilities.bindings.releases.actions.approve ??
     capabilities.bindings.promotions.actions.approve;
+  const promoteOp = capabilities.bindings.releases.actions.promote;
+  const exportOp = capabilities.bindings.releases.actions.export;
   const revokeOp = capabilities.bindings.releases.actions.revoke;
   const rollbackOp = capabilities.bindings.releases.actions.rollback;
 
   const listQuery = useBackendCollection("releases", listOp);
-  const actionMutation = useBackendAction(["releases", "overview-releases"]);
+  const actionMutation = useBackendAction(["releases"], ["release-detail"]);
   const [selected, setSelected] = useState<GenericRecord | null>(null);
   const [createJson, setCreateJson] = useState('{\n  "candidate_id": "",\n  "version": "1.0.0"\n}');
   const [createOpen, setCreateOpen] = useState(false);
+  const [createParseError, setCreateParseError] = useState<string | null>(null);
 
   const [pendingDialog, setPendingDialog] = useState<{
     op: OpenApiOperation;
@@ -91,23 +96,42 @@ export const ReleasesPage = () => {
               </div>
               <textarea
                 value={createJson}
-                onChange={(e) => setCreateJson(e.target.value)}
+                onChange={(e) => {
+                  setCreateJson(e.target.value);
+                  if (createParseError) setCreateParseError(null);
+                }}
                 rows={5}
                 aria-label="Release creation JSON payload"
                 className="w-full border border-solid border-white/16 bg-[#141414] p-3 font-geist-mono text-[12.5px] text-white focus-visible:outline-2 focus-visible:outline-white"
               />
+              {createParseError && (
+                <p role="alert" className="font-geist text-[12px] text-[#FCA5A5]">
+                  {createParseError}
+                </p>
+              )}
               <ApiErrorBanner error={actionMutation.error} />
               <button
                 type="button"
                 disabled={actionMutation.isPending}
                 onClick={async () => {
-                  const parsed = JSON.parse(createJson);
-                  await actionMutation.mutateAsync({
-                    op: createOp,
-                    body: parsed,
-                    actionLabel: "Create release",
-                  });
-                  setCreateOpen(false);
+                  let parsed: unknown;
+                  try {
+                    parsed = JSON.parse(createJson);
+                  } catch {
+                    setCreateParseError("Release payload must be valid JSON matching the API schema.");
+                    return;
+                  }
+                  setCreateParseError(null);
+                  try {
+                    await actionMutation.mutateAsync({
+                      op: createOp,
+                      body: parsed,
+                      actionLabel: "Create release",
+                    });
+                    setCreateOpen(false);
+                  } catch {
+                    // Surfaced via actionMutation.error banner
+                  }
                 }}
                 className="inline-flex h-[40px] cursor-pointer items-center justify-center border border-solid border-[#d9d9d9] bg-[#d9d9d9] px-4 font-geist text-[13px] font-medium text-[#232323] disabled:opacity-50"
               >
@@ -178,7 +202,7 @@ export const ReleasesPage = () => {
             />
           )}
 
-          {activeDetail && selectedId && (
+          {activeDetail && selectedId && selectedId !== "—" && (
             <div className="space-y-4 border border-solid border-white/22 bg-[#1a1a1a] p-5">
               <div className="flex flex-col gap-3 border-b border-solid border-white/14 pb-4 desktop-sm:flex-row desktop-sm:items-center desktop-sm:justify-between">
                 <div>
@@ -226,6 +250,23 @@ export const ReleasesPage = () => {
                     </button>
                   )}
 
+                  {approveOp && permissions.canApproveReleases && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingDialog({
+                          op: approveOp,
+                          title: "Approve Release",
+                          description: `Approve release ${selectedId} via ${approveOp.method} ${approveOp.path}?`,
+                          confirmLabel: "Approve Release",
+                        })
+                      }
+                      className="inline-flex h-[40px] cursor-pointer items-center justify-center border border-solid border-cyan-400/55 bg-cyan-500/[0.12] px-3.5 font-geist text-[12.5px] font-medium text-cyan-100 hover:bg-cyan-500/[0.2] whitespace-nowrap"
+                    >
+                      Approve
+                    </button>
+                  )}
+
                   {promoteOp && permissions.canApproveReleases && (
                     <button
                       type="button"
@@ -240,6 +281,23 @@ export const ReleasesPage = () => {
                       className="inline-flex h-[40px] cursor-pointer items-center justify-center border border-solid border-white/35 px-3.5 font-geist text-[12.5px] font-medium text-white hover:border-white/70 whitespace-nowrap"
                     >
                       Promote
+                    </button>
+                  )}
+
+                  {exportOp && permissions.canOperateLifecycle && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingDialog({
+                          op: exportOp,
+                          title: "Export Release to ONNX",
+                          description: `Dispatch ONNX export for release ${selectedId} via ${exportOp.method} ${exportOp.path}?`,
+                          confirmLabel: "Start Export",
+                        })
+                      }
+                      className="inline-flex h-[40px] cursor-pointer items-center justify-center border border-solid border-white/25 px-3.5 font-geist text-[12.5px] font-medium text-white/90 hover:border-cyan-400/60 whitespace-nowrap"
+                    >
+                      Export ONNX
                     </button>
                   )}
 
@@ -261,7 +319,7 @@ export const ReleasesPage = () => {
                     </button>
                   )}
 
-                  {rollbackOp && (
+                  {rollbackOp && permissions.canApproveReleases && (
                     <button
                       type="button"
                       onClick={() =>
@@ -278,6 +336,14 @@ export const ReleasesPage = () => {
                     </button>
                   )}
 
+                  <Link
+                    to="/console/exports"
+                    className="inline-flex h-[40px] items-center gap-1 border border-solid border-white/20 px-3 font-geist text-[12.5px] text-white/80 hover:border-cyan-400/50 whitespace-nowrap"
+                  >
+                    <span>Exports</span>
+                    <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                  </Link>
+
                   <button
                     type="button"
                     onClick={() => setSelected(null)}
@@ -290,11 +356,11 @@ export const ReleasesPage = () => {
 
               {!permissions.canApproveReleases && (
                 <p className="font-geist text-[12px] text-white/55">
-                  Signing, promotion, and revocation require an authenticated Approver role.
+                  Signing, promotion, and revocation require an authenticated Approver or Admin role.
                 </p>
               )}
 
-              <ApiErrorBanner error={actionMutation.error} />
+              <ApiErrorBanner error={detailQuery.error ?? actionMutation.error} />
 
               <div className="grid grid-cols-1 gap-4 desktop-sm:grid-cols-2">
                 <JsonViewer
@@ -329,13 +395,17 @@ export const ReleasesPage = () => {
             pending={actionMutation.isPending}
             onCancel={() => setPendingDialog(null)}
             onConfirm={async () => {
-              if (!pendingDialog || !selectedId) return;
-              await actionMutation.mutateAsync({
-                op: pendingDialog.op,
-                pathParams: { release_id: selectedId, id: selectedId },
-                actionLabel: pendingDialog.title,
-              });
-              setPendingDialog(null);
+              if (!pendingDialog || !selectedId || selectedId === "—") return;
+              try {
+                await actionMutation.mutateAsync({
+                  op: pendingDialog.op,
+                  pathParams: { release_id: selectedId, id: selectedId },
+                  actionLabel: pendingDialog.title,
+                });
+                setPendingDialog(null);
+              } catch {
+                setPendingDialog(null);
+              }
             }}
           />
         </>

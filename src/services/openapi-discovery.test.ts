@@ -91,7 +91,7 @@ test("parseOpenApiDocument resolves $ref schemas and discovers Phase 1 endpoints
   assert.equal(caps.bindings.releases.actions.sign?.path, "/api/v1/releases/{release_id}/sign");
 });
 
-test("fillOperationPath substitutes named and fallback route parameters cleanly", () => {
+test("fillOperationPath enforces strict multi-parameter substitution and rejects missing or traversal params", () => {
   assert.equal(
     fillOperationPath("/api/v1/releases/{release_id}/promote", { release_id: "rel-42" }),
     "/api/v1/releases/rel-42/promote",
@@ -100,6 +100,121 @@ test("fillOperationPath substitutes named and fallback route parameters cleanly"
     fillOperationPath("/api/v1/models/{model_id}", { id: "fraud/v2" }),
     "/api/v1/models/fraud%2Fv2",
   );
+  assert.equal(
+    fillOperationPath("/api/v1/experiments/{experiment_id}/runs/{run_id}", {
+      experiment_id: "exp-1",
+      run_id: "run-9",
+    }),
+    "/api/v1/experiments/exp-1/runs/run-9",
+  );
+
+  // Must NEVER reuse experiment_id for missing run_id
+  assert.throws(
+    () =>
+      fillOperationPath("/api/v1/experiments/{experiment_id}/runs/{run_id}", {
+        experiment_id: "exp-1",
+      }),
+    /run_id/,
+  );
+
+  // Rejects path traversal and empty values
+  assert.throws(() => fillOperationPath("/api/v1/models/{model_id}", { model_id: ".." }));
+  assert.throws(() => fillOperationPath("/api/v1/models/{model_id}", { model_id: "" }));
+});
+
+test("parseOpenApiDocument resolves OpenAPI 3.1 allOf, oneOf, anyOf, $ref siblings, and doc-level security", () => {
+  const doc: OpenApiDocument = {
+    openapi: "3.1.0",
+    info: { title: "ModelShip 3.1", version: "2.0.0" },
+    security: [{ SessionCookie: [] }],
+    components: {
+      securitySchemes: {
+        SessionCookie: { type: "apiKey", in: "cookie", name: "ms_session" },
+      },
+      schemas: {
+        BaseModel: {
+          type: "object",
+          required: ["id"],
+          properties: {
+            id: { type: "string" },
+            note: {
+              anyOf: [{ type: "string" }, { type: "null" }],
+            },
+          },
+        },
+        ExtendedModel: {
+          allOf: [
+            { $ref: "#/components/schemas/BaseModel" },
+            {
+              type: "object",
+              required: ["name"],
+              properties: {
+                name: { type: "string" },
+              },
+            },
+          ],
+        },
+        LoginChoice: {
+          oneOf: [
+            { type: "object", properties: { email: { type: "string" }, password: { type: "string" } } },
+            { type: "object", properties: { username: { type: "string" }, password: { type: "string" } } },
+          ],
+        },
+      },
+    },
+    paths: {
+      "/api/v1/health": {
+        get: { security: [], responses: { "200": { description: "OK" } } },
+      },
+      "/api/v1/models": {
+        post: {
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/ExtendedModel", description: "Create model" },
+              },
+            },
+          },
+          responses: { "201": { description: "Created" } },
+        },
+      },
+      "/api/v1/auth/login": {
+        post: {
+          security: [],
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/LoginChoice" },
+              },
+            },
+          },
+          responses: { "200": { description: "OK" } },
+        },
+      },
+    },
+  };
+
+  const caps = discoverCapabilities(doc);
+  assert.equal(caps.auth.usesCookies, true);
+  assert.equal(caps.auth.requiresAnyAuth, true);
+
+  const health = caps.operations.find((o) => o.id === "GET:/api/v1/health");
+  const createModel = caps.operations.find((o) => o.id === "POST:/api/v1/models");
+  assert.equal(health?.requiresAuth, false);
+  assert.equal(createModel?.requiresAuth, true);
+
+  const reqSchema = createModel?.requestBodySchema;
+  assert.equal(reqSchema?.description, "Create model");
+  assert.deepEqual(reqSchema?.required, ["id", "name"]);
+  const props = reqSchema?.properties as Record<string, Record<string, unknown>>;
+  assert.equal(props.id.type, "string");
+  assert.equal(props.name.type, "string");
+  assert.equal(props.note.type, "string");
+  assert.equal(props.note.nullable, true);
+
+  const loginSchema = caps.auth.login?.requestBodySchema;
+  assert.ok(Array.isArray(loginSchema?.oneOf));
+  assert.equal((loginSchema?.oneOf as unknown[]).length, 2);
 });
 
 test("discoverCapabilities binds nested ML workflow endpoints (runs, compare, evaluate jobs, artifact download)", () => {
@@ -130,4 +245,47 @@ test("discoverCapabilities binds nested ML workflow endpoints (runs, compare, ev
   assert.equal(caps.bindings.candidates.actions.evaluate?.path, "/api/v1/candidates/{candidate_id}/evaluate");
   assert.equal(caps.bindings.candidates.actions.jobStatus?.path, "/api/v1/jobs/{job_id}");
 });
+
+test("discoverCapabilities binds exports, jobs retry, and governance audit log endpoints", () => {
+  const doc: OpenApiDocument = {
+    openapi: "3.1.0",
+    info: { title: "ModelShip Governance API", version: "2.1.0" },
+    paths: {
+      "/api/v1/exports": { get: { responses: { "200": { description: "OK" } } } },
+      "/api/v1/releases/{release_id}/export": { post: { responses: { "202": { description: "Queued" } } } },
+      "/api/v1/jobs": { get: { responses: { "200": { description: "OK" } } } },
+      "/api/v1/jobs/{job_id}": { get: { responses: { "200": { description: "OK" } } } },
+      "/api/v1/jobs/{job_id}/retry": { post: { responses: { "202": { description: "Retrying" } } } },
+      "/api/v1/audit-logs": { get: { responses: { "200": { description: "OK" } } } },
+    },
+  };
+
+  const caps = discoverCapabilities(doc);
+  assert.equal(caps.sections.exports.supported, true);
+  assert.equal(caps.bindings.exports.list?.path, "/api/v1/exports");
+  assert.equal(caps.bindings.exports.actions.create?.path, "/api/v1/releases/{release_id}/export");
+  assert.equal(caps.sections.jobs.supported, true);
+  assert.equal(caps.bindings.jobs.list?.path, "/api/v1/jobs");
+  assert.equal(caps.bindings.jobs.actions.retry?.path, "/api/v1/jobs/{job_id}/retry");
+  assert.equal(caps.bindings.audit.list?.path, "/api/v1/audit-logs");
+  assert.equal(caps.sections.access.supported, true);
+});
+
+test("discoverCapabilities uses segment boundaries so sibling paths do not collide and binds audit_logs", () => {
+  const doc: OpenApiDocument = {
+    openapi: "3.1.0",
+    info: { title: "ModelShip Boundary Test", version: "1.0.0" },
+    paths: {
+      "/api/v1/models-archive": { get: { responses: { "200": { description: "OK" } } } },
+      "/api/v1/jobs-queue": { get: { responses: { "200": { description: "OK" } } } },
+      "/api/v1/audit_logs": { get: { responses: { "200": { description: "OK" } } } },
+    },
+  };
+
+  const caps = discoverCapabilities(doc);
+  assert.equal(caps.bindings.models.list, undefined);
+  assert.equal(caps.bindings.jobs.list, undefined);
+  assert.equal(caps.bindings.audit.list?.path, "/api/v1/audit_logs");
+});
+
 

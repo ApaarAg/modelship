@@ -1,5 +1,5 @@
 /* eslint-disable */
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Plus, X } from "lucide-react";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
@@ -108,7 +108,7 @@ export const ExperimentsPage = () => {
   }, [listOp, searchQuery, statusFilter]);
 
   const listQuery = useBackendCollection("experiments", listOp, serverQueryParams);
-  const createMutation = useBackendAction(["experiments", "overview-experiments"]);
+  const createMutation = useBackendAction(["experiments"]);
 
   const rawItems = listQuery.data?.items ?? [];
 
@@ -144,22 +144,37 @@ export const ExperimentsPage = () => {
 
   const { pageRows, totalPages, currentPage } = paginateRecords(processedRows, page, PAGE_SIZE);
 
+  useEffect(() => {
+    if (!createOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !createMutation.isPending) {
+        setCreateOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [createOpen, createMutation.isPending]);
+
   const handleCreateSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!createOp || !newName.trim()) return;
-    await createMutation.mutateAsync({
-      op: createOp,
-      body: {
-        name: newName.trim(),
-        ...(newDesc.trim() ? { description: newDesc.trim() } : {}),
-      },
-      actionLabel: `Create experiment ${newName.trim()}`,
-    });
-    setCreateSuccess(`Experiment "${newName.trim()}" created.`);
-    setNewName("");
-    setNewDesc("");
-    setCreateOpen(false);
-    listQuery.refetch();
+    const trimmedName = newName.trim();
+    try {
+      await createMutation.mutateAsync({
+        op: createOp,
+        body: {
+          name: trimmedName,
+          ...(newDesc.trim() ? { description: newDesc.trim() } : {}),
+        },
+        actionLabel: `Create experiment ${trimmedName}`,
+      });
+      setCreateSuccess(`Experiment "${trimmedName}" created.`);
+      setNewName("");
+      setNewDesc("");
+      setCreateOpen(false);
+    } catch {
+      // Error surfaced via createMutation.error inside the dialog
+    }
   };
 
   return (
@@ -289,8 +304,19 @@ export const ExperimentsPage = () => {
                       return (
                         <tr
                           key={`${expId}-${idx}`}
+                          tabIndex={detailHref ? 0 : undefined}
                           onClick={detailHref ? () => navigate(detailHref) : undefined}
-                          className={`h-[46px] transition-colors ${
+                          onKeyDown={
+                            detailHref
+                              ? (e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    navigate(detailHref);
+                                  }
+                                }
+                              : undefined
+                          }
+                          className={`h-[46px] transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:-outline-offset-2 ${
                             detailHref
                               ? "cursor-pointer hover:bg-cyan-500/[0.04]"
                               : "hover:bg-white/[0.02]"

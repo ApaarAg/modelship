@@ -69,7 +69,7 @@ export const CandidatesPage = () => {
   }, [listOp, searchQuery, verificationFilter, gateFilter]);
 
   const listQuery = useBackendCollection("candidates", listOp, serverQueryParams);
-  const actionMutation = useBackendAction(["candidates", "overview-candidates"]);
+  const actionMutation = useBackendAction(["candidates"]);
   const rawItems = listQuery.data?.items ?? [];
 
   const verificationOptions = useMemo(() => {
@@ -250,8 +250,19 @@ export const CandidatesPage = () => {
                       return (
                         <tr
                           key={`${candId}-${idx}`}
+                          tabIndex={detailHref ? 0 : undefined}
                           onClick={detailHref ? () => navigate(detailHref) : undefined}
-                          className={`h-[48px] transition-colors ${
+                          onKeyDown={
+                            detailHref
+                              ? (e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    navigate(detailHref);
+                                  }
+                                }
+                              : undefined
+                          }
+                          className={`h-[48px] transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:-outline-offset-2 ${
                             detailHref
                               ? "cursor-pointer hover:bg-cyan-500/[0.04]"
                               : "hover:bg-white/[0.02]"

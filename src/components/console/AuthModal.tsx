@@ -1,5 +1,5 @@
 /* eslint-disable */
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { KeyRound, ShieldAlert, X } from "lucide-react";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
@@ -15,16 +15,23 @@ export const AuthModal = ({ open, onClose }: { open: boolean; onClose: () => voi
   const [error, setError] = useState<Error | null>(null);
 
   const reducedMotion = useReducedMotion();
+  const openerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setError(null);
     dispatchConsoleOpticalPulse(1, 0.55);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !submitting) onClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (openerRef.current && openerRef.current.isConnected) {
+        openerRef.current.focus();
+      }
+    };
   }, [open, submitting, onClose]);
 
   const loginOp = capabilities.auth.login;

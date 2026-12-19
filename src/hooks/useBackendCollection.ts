@@ -1,6 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
-import { ApiClientError, invokeOperation, normalizeCollectionPayload } from "@/services/api-client";
+import {
+  buildMutationInvalidationKeys,
+  consoleQueryKeys,
+} from "@/lib/console-query-keys";
+import {
+  ApiClientError,
+  fetchArtifactBlob,
+  invokeOperation,
+  normalizeCollectionPayload,
+  sanitizeDownloadFilename,
+} from "@/services/api-client";
 import type { GenericRecord, OpenApiOperation } from "@/types/console";
 
 export function useBackendCollection<T extends GenericRecord = GenericRecord>(
@@ -11,8 +21,9 @@ export function useBackendCollection<T extends GenericRecord = GenericRecord>(
   const { config, capabilities } = useConsoleEnvironment();
 
   const query = useQuery<{ items: T[]; total: number; raw: unknown; fetchedAt: string }, ApiClientError>({
-    queryKey: ["console", "collection", config.baseUrl, key, operation?.id, queryParams],
+    queryKey: consoleQueryKeys.collection(config.baseUrl, key, operation?.id, queryParams),
     enabled: Boolean(config.baseUrl && operation),
+    staleTime: 15_000,
     retry: false,
     queryFn: async ({ signal }) => {
       if (!operation) {
@@ -57,8 +68,9 @@ export function useBackendDetail<T extends GenericRecord = GenericRecord>(
   );
 
   return useQuery<{ data: T | null; fetchedAt: string }, ApiClientError>({
-    queryKey: ["console", "detail", config.baseUrl, key, operation?.id, resolvedParams],
+    queryKey: consoleQueryKeys.detail(config.baseUrl, key, operation?.id, resolvedParams),
     enabled: Boolean(config.baseUrl && operation && hasValidParams),
+    staleTime: 15_000,
     retry: false,
     queryFn: async ({ signal }) => {
       if (!operation || !resolvedParams) {
@@ -74,9 +86,9 @@ export function useBackendDetail<T extends GenericRecord = GenericRecord>(
   });
 }
 
-export function useBackendAction(invalidatePrefix: string[]) {
+export function useBackendAction(invalidatePrefix: string[], invalidateDetailKeys: string[] = []) {
   const queryClient = useQueryClient();
-  const { capabilities, pushNotice } = useConsoleEnvironment();
+  const { config, capabilities, pushNotice } = useConsoleEnvironment();
 
   return useMutation<
     { data: unknown; status: number; latencyMs: number; requestId?: string },
@@ -98,10 +110,14 @@ export function useBackendAction(invalidatePrefix: string[]) {
       });
     },
     onSuccess: (res, vars) => {
-      for (const prefix of invalidatePrefix) {
-        queryClient.invalidateQueries({ queryKey: ["console", "collection", prefix] });
+      const targetKeys = buildMutationInvalidationKeys(
+        config.baseUrl,
+        invalidatePrefix,
+        invalidateDetailKeys,
+      );
+      for (const queryKey of targetKeys) {
+        queryClient.invalidateQueries({ queryKey });
       }
-      queryClient.invalidateQueries({ queryKey: ["console"] });
       pushNotice({
         kind: "success",
         title: vars.actionLabel,
@@ -142,48 +158,26 @@ export const downloadBackendArtifact = async (
   filename: string,
   extraParams?: Record<string, string | number>,
   directUrl?: string,
+  options?: { refreshPath?: string; signal?: AbortSignal },
 ): Promise<void> => {
-  const { loadApiConfig } = await import("@/services/api-config");
-  const { getAuthSession } = await import("@/services/auth-store");
-  const { fillOperationPath } = await import("@/services/openapi-discovery");
-
-  let targetUrl = directUrl;
-  if (!targetUrl && op) {
-    const config = loadApiConfig();
-    if (!config.baseUrl) throw new Error("Control Plane API URL is not configured.");
-    const resolved = fillOperationPath(op.path, {
-      artifact_id: artifactId,
-      id: artifactId,
-      ...(extraParams ?? {}),
-    });
-    targetUrl = `${config.baseUrl}${resolved.startsWith("/") ? resolved : `/${resolved}`}`;
-  }
-
-  if (!targetUrl) {
-    throw new Error("No backend artifact download endpoint exposed in /openapi.json.");
-  }
-
-  const session = getAuthSession();
-  const headers: Record<string, string> = {};
-  if (session?.accessToken && !session.cookieMode) {
-    headers.Authorization = `${session.tokenType ?? "Bearer"} ${session.accessToken}`;
-  }
-
-  const res = await fetch(targetUrl, {
-    method: op?.method ?? "GET",
-    headers,
-    credentials: session?.cookieMode ? "include" : "same-origin",
+  const blob = await fetchArtifactBlob({
+    op,
+    artifactId,
+    extraParams,
+    directUrl,
+    refreshPath: options?.refreshPath,
+    signal: options?.signal,
   });
-  if (!res.ok) {
-    throw new Error(`Artifact download failed with HTTP ${res.status}`);
-  }
-  const blob = await res.blob();
+  const safeName = sanitizeDownloadFilename(filename);
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = objectUrl;
-  link.download = filename;
+  link.download = safeName;
   document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
 };

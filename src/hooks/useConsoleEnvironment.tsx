@@ -9,16 +9,20 @@ import {
 } from "@/services/api-config";
 import {
   apiRequest,
+  buildLoginRequest,
   fetchOpenApiSpec,
   normalizeCollectionPayload,
   probeApiHealth,
 } from "@/services/api-client";
+import { consoleQueryKeys } from "@/lib/console-query-keys";
 import {
+  getAuthGeneration,
   getAuthSnapshot,
   markSessionTerminated,
   parseAuthUser,
   setAuthSession,
   subscribeAuthSession,
+  updateAuthSessionIfCurrent,
   type AuthStateSnapshot,
 } from "@/services/auth-store";
 import { discoverCapabilities } from "@/services/openapi-discovery";
@@ -75,6 +79,7 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
   const [selectedEnvironment, setSelectedEnvironment] = useState<string>("all");
   const [notices, setNotices] = useState<ActivityNotice[]>([]);
   const prevAuthStatusRef = useRef<AuthLifecycleStatus>(authState.status);
+  const meSyncedGenRef = useRef<number>(-1);
 
   useEffect(() => {
     return subscribeAuthSession(setAuthState);
@@ -93,18 +98,25 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
 
   const clearNotices = useCallback(() => setNotices([]), []);
 
+  const invalidateAuthenticatedQueries = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: consoleQueryKeys.allCollections() });
+    queryClient.invalidateQueries({ queryKey: consoleQueryKeys.allDetails() });
+    queryClient.invalidateQueries({ queryKey: consoleQueryKeys.allEnvironments() });
+    queryClient.invalidateQueries({ queryKey: consoleQueryKeys.allEvalJobs() });
+  }, [queryClient]);
+
   useEffect(() => {
     const prev = prevAuthStatusRef.current;
     prevAuthStatusRef.current = authState.status;
     if (prev === "authenticated" && (authState.status === "expired" || authState.status === "revoked")) {
-      queryClient.invalidateQueries({ queryKey: ["console"] });
+      invalidateAuthenticatedQueries();
       pushNotice({
         kind: "error",
         title: authState.status === "revoked" ? "Session revoked" : "Session expired",
         detail: authState.reason ?? "Please sign in again to continue.",
       });
     }
-  }, [authState.status, authState.reason, pushNotice, queryClient]);
+  }, [authState.status, authState.reason, pushNotice, invalidateAuthenticatedQueries]);
 
   const specQuery = useQuery<OpenApiDocument, Error>({
     queryKey: ["console", "openapi", config.baseUrl, config.openApiPath],
@@ -156,10 +168,17 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
 
   const availableEnvironments = useMemo(() => envQuery.data ?? [], [envQuery.data]);
 
-  // Sync /auth/me user identity when a session exists and backend exposes /me
+  // Sync /auth/me user identity once per authenticated session generation
   const meOp = capabilities.auth.me;
+  const hasSession = Boolean(authState.session);
+  const currentGen = getAuthGeneration();
   useEffect(() => {
-    if (!config.baseUrl || !authState.session || !meOp) return;
+    if (!config.baseUrl || !hasSession || !meOp) return;
+    if (meSyncedGenRef.current === currentGen) return;
+    const expectedGen = currentGen;
+    meSyncedGenRef.current = expectedGen;
+
+    let settled = false;
     const controller = new AbortController();
     apiRequest<Record<string, unknown>>(meOp.path, {
       method: meOp.method,
@@ -167,33 +186,60 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
       refreshPath: capabilities.auth.refresh?.path,
     })
       .then((res) => {
+        settled = true;
+        if (getAuthGeneration() !== expectedGen) return;
         const parsedUser = parseAuthUser(res.data);
-        const latest = getAuthSnapshot().session;
-        if (parsedUser && latest) {
-          setAuthSession({ ...latest, user: parsedUser });
+        if (parsedUser) {
+          updateAuthSessionIfCurrent(expectedGen, (latest) => ({ ...latest, user: parsedUser }));
         }
       })
       .catch((err: unknown) => {
+        if ((err as Error)?.name === "AbortError") return;
+        settled = true;
+        if (getAuthGeneration() !== expectedGen) return;
         const status = err && typeof err === "object" && "status" in err ? (err as { status: number }).status : 0;
-        if (status === 401 || status === 403) {
+        if (status === 401) {
           markSessionTerminated("expired", "Identity check failed. Sign in again.");
+        } else if (status === 403) {
+          // 403 Forbidden means the user is authenticated but lacks permission
+          // for this endpoint; do not terminate the session.
+          pushNotice({
+            kind: "error",
+            title: "Identity endpoint forbidden",
+            detail: "Your account is signed in, but lacks permission to access the profile endpoint (HTTP 403).",
+          });
         }
       });
-    return () => controller.abort();
-  }, [config.baseUrl, authState.session?.accessToken, authState.session?.cookieMode, meOp, capabilities.auth.refresh?.path]);
+    return () => {
+      controller.abort();
+      if (!settled && meSyncedGenRef.current === expectedGen) {
+        meSyncedGenRef.current = -1;
+      }
+    };
+  }, [config.baseUrl, hasSession, currentGen, meOp, capabilities.auth.refresh?.path, pushNotice]);
 
   const updateConfig = useCallback(
     (next: { baseUrl: string; openApiPath?: string; healthPath?: string }) => {
       const updated = saveApiConfig(next);
+      const baseUrlChanged = updated.baseUrl !== config.baseUrl;
       setConfig(updated);
       setSelectedEnvironment("all");
-      queryClient.invalidateQueries({ queryKey: ["console"] });
+      if (baseUrlChanged) {
+        // Never carry in-memory credentials or cached data from one Control Plane API to another
+        meSyncedGenRef.current = -1;
+        setAuthSession(null, { status: "unauthenticated" });
+        queryClient.removeQueries({ queryKey: ["console"] });
+      } else {
+        queryClient.invalidateQueries({ queryKey: ["console", "openapi"] });
+        queryClient.invalidateQueries({ queryKey: ["console", "health"] });
+      }
     },
-    [queryClient],
+    [config.baseUrl, queryClient],
   );
 
   const resetConfig = useCallback(() => {
     const updated = clearStoredApiConfig();
+    meSyncedGenRef.current = -1;
     setConfig(updated);
     setAuthSession(null);
     setSelectedEnvironment("all");
@@ -209,24 +255,24 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
         );
       }
 
-      const useForm = loginOp.requestBodyContentType === "application/x-www-form-urlencoded";
-      const bodyPayload = useForm
-        ? new URLSearchParams({ username: usernameOrEmail, password }).toString()
-        : {
-            email: usernameOrEmail,
-            username: usernameOrEmail,
-            password,
-          };
+      const loginReq = buildLoginRequest(loginOp, usernameOrEmail, password, {
+        usesCookies: capabilities.auth.usesCookies,
+        baseUrl: config.baseUrl,
+      });
 
       const res = await apiRequest<Record<string, unknown>>(loginOp.path, {
         method: loginOp.method,
-        body: bodyPayload,
-        headers: useForm ? { "Content-Type": "application/x-www-form-urlencoded" } : undefined,
+        body: loginReq.body,
+        headers: Object.keys(loginReq.headers).length > 0 ? loginReq.headers : undefined,
+        credentials: loginReq.credentials,
         skipAuth: true,
         skipRefresh: true,
       });
 
-      const payload = res.data ?? {};
+      const payload =
+        res.data && typeof res.data === "object" && !Array.isArray(res.data)
+          ? res.data
+          : {};
       const accessToken =
         (typeof payload.access_token === "string" && payload.access_token) ||
         (typeof payload.accessToken === "string" && payload.accessToken) ||
@@ -243,49 +289,70 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
           ? Date.now() + payload.expires_in * 1000
           : undefined;
 
+      const tokenType = typeof payload.token_type === "string" ? payload.token_type : "Bearer";
       let user = parseAuthUser(payload);
+      let cookieMode = !accessToken;
 
-      // Support HttpOnly cookie sessions if backend authenticates without returning bearer tokens in JSON
-      const cookieMode = !accessToken && Boolean(user);
-      if (!accessToken && !cookieMode) {
-        throw new Error("Login response did not include an access token or verified user session.");
-      }
-
-      if (!user && capabilities.auth.me) {
-        setAuthSession({
-          accessToken,
-          refreshToken,
-          expiresAt,
-          cookieMode,
-          tokenType: "Bearer",
-          user: null,
-        });
+      if (!accessToken && !user) {
+        if (!capabilities.auth.me) {
+          throw new Error("Login response did not include an access token or verified user session.");
+        }
+        // Verify HttpOnly cookie-only session against /me before storing authenticated state
         try {
           const meRes = await apiRequest<Record<string, unknown>>(capabilities.auth.me.path, {
             method: capabilities.auth.me.method,
+            credentials: "include",
+            skipRefresh: true,
+          });
+          user = parseAuthUser(meRes.data);
+          if (!user) {
+            throw new Error("Session verification endpoint returned no user identity.");
+          }
+          cookieMode = true;
+        } catch (err) {
+          setAuthSession(null, { status: "unauthenticated" });
+          const detail = err instanceof Error ? err.message : "Session verification failed.";
+          throw new Error(
+            `Login succeeded without an access token, and cookie session verification failed: ${detail}`,
+          );
+        }
+      } else if (accessToken && !user && capabilities.auth.me) {
+        try {
+          const meRes = await apiRequest<Record<string, unknown>>(capabilities.auth.me.path, {
+            method: capabilities.auth.me.method,
+            headers: { Authorization: `${tokenType} ${accessToken}` },
+            skipAuth: true,
+            skipRefresh: true,
           });
           user = parseAuthUser(meRes.data);
         } catch {
-          // Proceed with authenticated session while awaiting /me
+          // Bearer token was issued; allow session establishment while /me syncs
         }
       }
 
+      const fetchedMeDuringLogin = Boolean(
+        (!accessToken && !parseAuthUser(payload) && capabilities.auth.me) ||
+          (accessToken && !parseAuthUser(payload) && capabilities.auth.me),
+      );
       setAuthSession({
         accessToken,
         refreshToken,
         expiresAt,
         cookieMode,
-        tokenType: typeof payload.token_type === "string" ? payload.token_type : "Bearer",
+        tokenType,
         user,
       });
-      queryClient.invalidateQueries({ queryKey: ["console"] });
+      if (fetchedMeDuringLogin) {
+        meSyncedGenRef.current = getAuthGeneration();
+      }
+      invalidateAuthenticatedQueries();
       pushNotice({
         kind: "success",
         title: "Signed in",
         detail: `Authenticated as ${user?.email ?? user?.username ?? usernameOrEmail} (${user?.role ?? "Viewer"}).`,
       });
     },
-    [capabilities.auth.login, capabilities.auth.me, pushNotice, queryClient],
+    [capabilities.auth.login, capabilities.auth.me, capabilities.auth.usesCookies, config.baseUrl, invalidateAuthenticatedQueries, pushNotice],
   );
 
   const logoutSession = useCallback(async () => {
@@ -296,6 +363,7 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
         await apiRequest(logoutOp.path, {
           method: logoutOp.method,
           body: current.refreshToken ? { refresh_token: current.refreshToken } : undefined,
+          credentials: current.cookieMode ? "include" : "same-origin",
           skipRefresh: true,
         });
       }
@@ -303,14 +371,14 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
       // Always clear client session state on logout
     } finally {
       setAuthSession(null, { status: "unauthenticated" });
-      queryClient.invalidateQueries({ queryKey: ["console"] });
+      invalidateAuthenticatedQueries();
       pushNotice({
         kind: "info",
         title: "Signed out",
         detail: "In-memory session credentials cleared.",
       });
     }
-  }, [capabilities.auth.logout, pushNotice, queryClient]);
+  }, [capabilities.auth.logout, invalidateAuthenticatedQueries, pushNotice]);
 
   const health: HealthProbeResult = useMemo(() => {
     if (!config.baseUrl) {
@@ -341,35 +409,65 @@ export const ConsoleEnvironmentProvider = ({ children }: { children: ReactNode }
     [authState.session?.user],
   );
 
-  const value: ConsoleEnvironmentValue = {
-    config,
-    updateConfig,
-    resetConfig,
-    openApiDoc: specQuery.data ?? null,
-    openApiError: specQuery.error ?? null,
-    isLoadingSpec: specQuery.isFetching,
-    refetchSpec: async () => {
-      await specQuery.refetch();
-    },
-    capabilities,
-    health,
-    isCheckingHealth: healthQuery.isFetching,
-    refetchHealth: async () => {
-      await healthQuery.refetch();
-    },
-    session: authState.session,
-    authStatus: authState.status,
-    authReason: authState.reason,
-    permissions,
-    loginWithCredentials,
-    logoutSession,
-    availableEnvironments,
-    selectedEnvironment,
-    setSelectedEnvironment,
-    notices,
-    pushNotice,
-    clearNotices,
-  };
+  const refetchSpec = useCallback(async () => {
+    await specQuery.refetch();
+  }, [specQuery]);
+
+  const refetchHealth = useCallback(async () => {
+    await healthQuery.refetch();
+  }, [healthQuery]);
+
+  const value: ConsoleEnvironmentValue = useMemo(
+    () => ({
+      config,
+      updateConfig,
+      resetConfig,
+      openApiDoc: specQuery.data ?? null,
+      openApiError: specQuery.error ?? null,
+      isLoadingSpec: specQuery.isFetching,
+      refetchSpec,
+      capabilities,
+      health,
+      isCheckingHealth: healthQuery.isFetching,
+      refetchHealth,
+      session: authState.session,
+      authStatus: authState.status,
+      authReason: authState.reason,
+      permissions,
+      loginWithCredentials,
+      logoutSession,
+      availableEnvironments,
+      selectedEnvironment,
+      setSelectedEnvironment,
+      notices,
+      pushNotice,
+      clearNotices,
+    }),
+    [
+      config,
+      updateConfig,
+      resetConfig,
+      specQuery.data,
+      specQuery.error,
+      specQuery.isFetching,
+      refetchSpec,
+      capabilities,
+      health,
+      healthQuery.isFetching,
+      refetchHealth,
+      authState.session,
+      authState.status,
+      authState.reason,
+      permissions,
+      loginWithCredentials,
+      logoutSession,
+      availableEnvironments,
+      selectedEnvironment,
+      notices,
+      pushNotice,
+      clearNotices,
+    ],
+  );
 
   return (
     <ConsoleEnvironmentContext.Provider value={value}>

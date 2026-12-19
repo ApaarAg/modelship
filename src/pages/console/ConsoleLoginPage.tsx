@@ -3,6 +3,7 @@ import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeft, KeyRound, Settings, ShieldAlert } from "lucide-react";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
 import { ApiErrorBanner } from "@/components/console/console-ui";
+import { safeConsoleReturnPath } from "@/lib/route-protection";
 
 export const ConsoleLoginPage = () => {
   const location = useLocation();
@@ -21,8 +22,8 @@ export const ConsoleLoginPage = () => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
-  const fromPath =
-    (location.state as { from?: { pathname?: string } } | null)?.from?.pathname ?? "/console";
+  const rawFrom = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname;
+  const fromPath = safeConsoleReturnPath(rawFrom);
 
   if (session) {
     return <Navigate to={fromPath === "/console/login" ? "/console" : fromPath} replace />;

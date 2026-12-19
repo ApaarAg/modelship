@@ -36,25 +36,22 @@ export const OverviewPage = () => {
   } = useConsoleEnvironment();
 
   const experimentsQ = useBackendCollection(
-    "overview-experiments",
+    "experiments",
     capabilities.bindings.experiments.list ?? capabilities.bindings.runs.list,
   );
-  const modelsQ = useBackendCollection("overview-models", capabilities.bindings.models.list);
-  const candidatesQ = useBackendCollection(
-    "overview-candidates",
-    capabilities.bindings.candidates.list,
-  );
-  const releasesQ = useBackendCollection("overview-releases", capabilities.bindings.releases.list);
+  const modelsQ = useBackendCollection("models", capabilities.bindings.models.list);
+  const candidatesQ = useBackendCollection("candidates", capabilities.bindings.candidates.list);
+  const releasesQ = useBackendCollection("releases", capabilities.bindings.releases.list);
   const deploymentsQ = useBackendCollection(
-    "overview-deployments",
+    "deployments",
     capabilities.bindings.deployments.list,
     selectedEnvironment !== "all" ? { environment: selectedEnvironment } : undefined,
   );
   const monitoringQ = useBackendCollection(
-    "overview-monitoring",
+    "monitoring",
     capabilities.bindings.monitoring.list ?? capabilities.bindings.monitoring.actions.drift,
   );
-  const alertsQ = useBackendCollection("overview-alerts", capabilities.bindings.alerts.list);
+  const alertsQ = useBackendCollection("alerts", capabilities.bindings.alerts.list);
 
   const countOrPlaceholder = (
     op: OpenApiOperation | undefined,

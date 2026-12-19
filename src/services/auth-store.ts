@@ -1,5 +1,5 @@
 import type { AuthLifecycleStatus, AuthSession, AuthUser } from "../types/console";
-import { normalizeRole } from "../lib/rbac";
+import { extractRoleStrings, hasExplicitRole, resolveHighestRole } from "../lib/rbac";
 
 export interface AuthStateSnapshot {
   session: AuthSession | null;
@@ -10,6 +10,8 @@ export interface AuthStateSnapshot {
 type Listener = (snapshot: AuthStateSnapshot) => void;
 
 const listeners = new Set<Listener>();
+
+let authGeneration = 0;
 
 /**
  * Sensitive access and refresh tokens remain strictly in JS memory.
@@ -28,6 +30,8 @@ const notify = () => {
 export const getAuthSnapshot = (): AuthStateSnapshot => currentState;
 
 export const getAuthSession = (): AuthSession | null => currentState.session;
+
+export const getAuthGeneration = (): number => authGeneration;
 
 export const decodeJwtExpiryMs = (token: string | undefined): number | null => {
   if (!token || typeof token !== "string") return null;
@@ -63,13 +67,22 @@ export const isSessionAccessExpired = (
 
 export const redactSensitiveTokenText = (text: string): string =>
   text
-    .replace(/(bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi, "$1[REDACTED]")
-    .replace(/("?(?:refresh_token|refreshToken|access_token|accessToken|password)"?\s*[:=]\s*)"?[^"\s,}]+/gi, "$1[REDACTED]");
+    .replace(/((?:bearer|basic)\s+)[A-Za-z0-9\-._~+/]+=*/gi, "$1[REDACTED]")
+    .replace(
+      /("?(?:refresh_token|refreshToken|access_token|accessToken|id_token|idToken|api_key|apiKey|client_secret|clientSecret|secret|password|authorization|set-cookie|cookie)"?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /([?&](?:X-Amz-Signature|X-Goog-Signature|sig|signature|token|access_token|api_key|key)=)[^&\s"'<>]+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]");
 
 export const setAuthSession = (
   session: AuthSession | null,
   opts?: { status?: AuthLifecycleStatus; reason?: string },
 ) => {
+  authGeneration += 1;
   if (session) {
     const derivedExpiry =
       session.expiresAt ?? decodeJwtExpiryMs(session.accessToken) ?? undefined;
@@ -88,6 +101,28 @@ export const setAuthSession = (
   notify();
 };
 
+/**
+ * Updates the active session in place only if no login, logout, or backend switch
+ * has occurred since expectedGeneration was captured.
+ */
+export const updateAuthSessionIfCurrent = (
+  expectedGeneration: number,
+  updater: (current: AuthSession) => AuthSession,
+): boolean => {
+  if (expectedGeneration !== authGeneration || !currentState.session) {
+    return false;
+  }
+  const next = updater(currentState.session);
+  const derivedExpiry =
+    next.expiresAt ?? decodeJwtExpiryMs(next.accessToken) ?? undefined;
+  currentState = {
+    ...currentState,
+    session: { ...next, expiresAt: derivedExpiry },
+  };
+  notify();
+  return true;
+};
+
 export const markSessionTerminated = (
   status: Extract<AuthLifecycleStatus, "expired" | "revoked" | "unauthenticated">,
   reason?: string,
@@ -102,19 +137,38 @@ export const subscribeAuthSession = (listener: Listener): (() => void) => {
   };
 };
 
+const getUserCandidate = (
+  payload: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | null => {
+  if (!payload || typeof payload !== "object") return null;
+  return payload.user && typeof payload.user === "object" && !Array.isArray(payload.user)
+    ? (payload.user as Record<string, unknown>)
+    : payload;
+};
+
+export const payloadHasExplicitRole = (
+  payload: Record<string, unknown> | null | undefined,
+): boolean => {
+  const candidate = getUserCandidate(payload);
+  if (!candidate) return false;
+  return (
+    hasExplicitRole(candidate.role) ||
+    hasExplicitRole(candidate.roles) ||
+    hasExplicitRole(candidate.user_role)
+  );
+};
+
 export const parseAuthUser = (
   payload: Record<string, unknown> | null | undefined,
 ): AuthUser | null => {
-  if (!payload || typeof payload !== "object") return null;
-  const candidate =
-    payload.user && typeof payload.user === "object"
-      ? (payload.user as Record<string, unknown>)
-      : payload;
+  const candidate = getUserCandidate(payload);
+  if (!candidate) return null;
 
   const rawId = candidate.id ?? candidate.user_id ?? candidate.sub ?? candidate.email ?? candidate.username;
   if (!rawId) return null;
 
-  const role = normalizeRole(candidate.role ?? candidate.roles ?? candidate.user_role);
+  const rawRoles = extractRoleStrings(candidate.role, candidate.roles, candidate.user_role);
+  const role = resolveHighestRole(candidate.role, candidate.roles, candidate.user_role);
 
   return {
     id: String(rawId),
@@ -122,8 +176,32 @@ export const parseAuthUser = (
     username: typeof candidate.username === "string" ? candidate.username : undefined,
     name: typeof candidate.name === "string" ? candidate.name : undefined,
     role,
+    roles: rawRoles.length > 0 ? rawRoles : undefined,
     permissions: Array.isArray(candidate.permissions)
       ? candidate.permissions.map(String)
       : undefined,
   };
+};
+
+/**
+ * Merges a user object from a token refresh payload without silently downgrading
+ * the existing user's role if the refresh payload omits role claims.
+ */
+export const mergeRefreshedAuthUser = (
+  existing: AuthUser | null,
+  payload: Record<string, unknown> | null | undefined,
+): AuthUser | null => {
+  const parsed = parseAuthUser(payload);
+  if (!parsed) return existing;
+  if (!existing) return parsed;
+  if (!payloadHasExplicitRole(payload)) {
+    return {
+      ...existing,
+      ...parsed,
+      role: existing.role,
+      roles: existing.roles,
+      permissions: parsed.permissions ?? existing.permissions,
+    };
+  }
+  return parsed;
 };

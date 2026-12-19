@@ -66,7 +66,7 @@ const extractFailureReasons = (candidate: GenericRecord | null): string[] => {
 
 export const CandidateDetailPage = () => {
   const { candidateId } = useParams<{ candidateId: string }>();
-  const decodedId = candidateId ? decodeURIComponent(candidateId) : "";
+  const decodedId = candidateId ?? "";
   const queryClient = useQueryClient();
   const { config, capabilities, permissions, pushNotice } = useConsoleEnvironment();
 
@@ -99,7 +99,10 @@ export const CandidateDetailPage = () => {
   const gatesSubQ = useBackendDetail("candidate-gates", gatesOp, decodedId ? pathParams : undefined);
   const reportSubQ = useBackendDetail("candidate-report", reportOp, decodedId ? pathParams : undefined);
 
-  const actionMutation = useBackendAction(["candidates", "overview-candidates"]);
+  const actionMutation = useBackendAction(
+    ["candidates"],
+    ["candidate-detail", "candidate-manifest", "candidate-gates", "candidate-report"],
+  );
 
   const candidate = detailQ.data?.data ?? null;
 
@@ -119,6 +122,7 @@ export const CandidateDetailPage = () => {
     enabled: Boolean(config.baseUrl && jobStatusOp && knownJobId),
     retry: false,
     refetchInterval: (query) => {
+      if (query.state.error) return false;
       const data = query.state.data;
       if (!data) return activeJobId ? 2000 : false;
       const state = normalizeEvaluationJobState(data.status ?? data.state);
@@ -151,7 +155,9 @@ export const CandidateDetailPage = () => {
 
   useEffect(() => {
     if (activeJobId && isEvaluationTerminalStatus(jobState)) {
-      queryClient.invalidateQueries({ queryKey: ["console", "detail"] });
+      for (const dk of ["candidate-detail", "candidate-manifest", "candidate-gates", "candidate-report"]) {
+        queryClient.invalidateQueries({ queryKey: ["console", "detail", config.baseUrl, dk] });
+      }
       queryClient.invalidateQueries({ queryKey: ["console", "collection", config.baseUrl, "candidates"] });
       setStatusNotice(
         jobState === "completed"
@@ -564,6 +570,7 @@ export const CandidateDetailPage = () => {
                             typeof art.raw.download_url === "string"
                               ? art.raw.download_url
                               : undefined,
+                            { refreshPath: capabilities.auth.refresh?.path },
                           );
                           pushNotice({
                             kind: "success",

@@ -8,11 +8,13 @@ export type ConsoleSectionKey =
   | "models"
   | "candidates"
   | "releases"
+  | "exports"
   | "deployments"
   | "rollbacks"
   | "predictions"
   | "monitoring"
   | "alerts"
+  | "jobs"
   | "playground"
   | "api-docs"
   | "access"
@@ -57,6 +59,7 @@ export interface OpenApiDocument {
     description?: string;
   };
   servers?: Array<{ url: string; description?: string }>;
+  security?: Array<Record<string, string[]>>;
   paths?: Record<string, Record<string, Record<string, unknown>>>;
   components?: {
     schemas?: Record<string, Record<string, unknown>>;
@@ -82,6 +85,9 @@ export interface DiscoveredCapabilities {
     refresh?: OpenApiOperation;
     logout?: OpenApiOperation;
     me?: OpenApiOperation;
+    usesCookies?: boolean;
+    requiresAnyAuth?: boolean;
+    securitySchemes?: string[];
   };
   sections: Record<ConsoleSectionKey, { supported: boolean; reason?: string }>;
   bindings: {
@@ -92,12 +98,15 @@ export interface DiscoveredCapabilities {
     artifacts: CapabilityBinding;
     evaluations: CapabilityBinding;
     releases: CapabilityBinding;
+    exports: CapabilityBinding;
     promotions: CapabilityBinding;
     deployments: CapabilityBinding;
     rollbacks: CapabilityBinding;
     predictions: CapabilityBinding;
     monitoring: CapabilityBinding;
     alerts: CapabilityBinding;
+    jobs: CapabilityBinding;
+    audit: CapabilityBinding;
     access: CapabilityBinding;
   };
 }
@@ -108,6 +117,7 @@ export interface AuthUser {
   username?: string;
   name?: string;
   role: ConsoleRole;
+  roles?: string[];
   permissions?: string[];
 }
 

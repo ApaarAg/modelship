@@ -7,7 +7,7 @@ import {
   useReducedMotion,
   type Transition,
   type Variants,
-} from "motion/react";
+} from "framer-motion";
 
 export type PresetType = "blur" | "fade-in-blur" | "scale" | "fade" | "slide";
 export type PerType = "word" | "char" | "line";

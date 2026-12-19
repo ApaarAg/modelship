@@ -1,5 +1,6 @@
-/* eslint-disable */
 import { useState } from "react";
+import { Link } from "react-router-dom";
+import { ArrowUpRight } from "lucide-react";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
 import {
   formatTimestamp,
@@ -26,7 +27,7 @@ export const AlertsPage = () => {
   const resolveOp = capabilities.bindings.alerts.actions.resolve;
 
   const listQuery = useBackendCollection("alerts", listOp);
-  const actionMutation = useBackendAction(["alerts", "overview-alerts"]);
+  const actionMutation = useBackendAction(["alerts"]);
   const [selected, setSelected] = useState<GenericRecord | null>(null);
   const [pendingAction, setPendingAction] = useState<{
     op: OpenApiOperation;
@@ -104,7 +105,7 @@ export const AlertsPage = () => {
             />
           )}
 
-          {selected && selectedId && (
+          {selected && selectedId && selectedId !== "—" && (
             <div className="space-y-4 border border-solid border-white/22 bg-[#1a1a1a] p-5">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-solid border-white/14 pb-3">
                 <h2 className="font-gemunu text-[21px] font-medium text-white">
@@ -141,6 +142,13 @@ export const AlertsPage = () => {
                       Resolve
                     </button>
                   )}
+                  <Link
+                    to="/console/rollbacks"
+                    className="inline-flex h-[40px] items-center gap-1.5 border border-solid border-cyan-400/50 bg-cyan-500/[0.1] px-3.5 font-geist text-[12.5px] font-medium text-cyan-100 hover:bg-cyan-500/[0.18]"
+                  >
+                    <span>Rollbacks</span>
+                    <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                  </Link>
                   <button
                     type="button"
                     onClick={() => setSelected(null)}
@@ -163,13 +171,17 @@ export const AlertsPage = () => {
             pending={actionMutation.isPending}
             onCancel={() => setPendingAction(null)}
             onConfirm={async () => {
-              if (!pendingAction || !selectedId) return;
-              await actionMutation.mutateAsync({
-                op: pendingAction.op,
-                pathParams: { alert_id: selectedId, id: selectedId },
-                actionLabel: pendingAction.title,
-              });
-              setPendingAction(null);
+              if (!pendingAction || !selectedId || selectedId === "—") return;
+              try {
+                await actionMutation.mutateAsync({
+                  op: pendingAction.op,
+                  pathParams: { alert_id: selectedId, id: selectedId },
+                  actionLabel: pendingAction.title,
+                });
+                setPendingAction(null);
+              } catch {
+                setPendingAction(null);
+              }
             }}
           />
         </>

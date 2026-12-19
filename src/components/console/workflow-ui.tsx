@@ -37,7 +37,7 @@ import type {
   GateCheckItem,
   VerificationCheckItem,
 } from "@/services/ml-workflow-helpers";
-import { mapCandidateStatusDisplay } from "@/services/ml-workflow-helpers";
+import { isLowerBetterMetric, mapCandidateStatusDisplay } from "@/services/ml-workflow-helpers";
 
 export {
   ApiErrorBanner as ErrorPanel,
@@ -432,27 +432,38 @@ export const RunComparisonTable = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-white/10">
-              {metricRows.map((row) => (
-                <tr key={row.metric} className="h-[40px] hover:bg-white/[0.02]">
-                  <td className="px-4 py-2 font-geist-mono text-[12px] text-white/80">
-                    {row.metric}
-                  </td>
-                  {runIds.map((id) => {
-                    const val = row.values[id];
-                    const isBest = val !== undefined && row.max !== undefined && val === row.max && row.max !== row.min;
-                    return (
-                      <td
-                        key={id}
-                        className={`px-4 py-2 font-geist-mono text-[12px] tabular-nums ${
-                          isBest ? "text-cyan-300 font-semibold" : "text-white/75"
-                        }`}
-                      >
-                        {val !== undefined ? val.toFixed(4).replace(/\.?0+$/, "") : "—"}
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
+              {metricRows.map((row) => {
+                const lowerIsBetter = isLowerBetterMetric(row.metric);
+                const bestVal = lowerIsBetter ? row.min : row.max;
+                return (
+                  <tr key={row.metric} className="h-[40px] hover:bg-white/[0.02]">
+                    <td className="px-4 py-2 font-geist-mono text-[12px] text-white/80">
+                      {row.metric}
+                      {lowerIsBetter && (
+                        <span className="ml-1.5 text-[10px] text-white/40">↓</span>
+                      )}
+                    </td>
+                    {runIds.map((id) => {
+                      const val = row.values[id];
+                      const isBest =
+                        val !== undefined &&
+                        bestVal !== undefined &&
+                        val === bestVal &&
+                        row.max !== row.min;
+                      return (
+                        <td
+                          key={id}
+                          className={`px-4 py-2 font-geist-mono text-[12px] tabular-nums ${
+                            isBest ? "text-cyan-300 font-semibold" : "text-white/75"
+                          }`}
+                        >
+                          {val !== undefined ? val.toFixed(4).replace(/\.?0+$/, "") : "—"}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}

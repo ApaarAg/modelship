@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
+import { redactSensitiveTokenText } from "@/services/auth-store";
 
 interface Props {
   children: ReactNode;
@@ -17,9 +18,10 @@ export class ConsoleErrorBoundary extends Component<Props, State> {
   };
 
   static getDerivedStateFromError(error: Error): State {
+    const raw = error?.message || "Unexpected rendering failure inside ModelShip Console.";
     return {
       hasError: true,
-      message: error?.message || "Unexpected rendering failure inside ModelShip Console.",
+      message: redactSensitiveTokenText(raw),
     };
   }
 

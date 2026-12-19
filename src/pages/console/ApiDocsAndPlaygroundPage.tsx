@@ -136,6 +136,8 @@ export const ApiDocsPage = () => {
                       type="button"
                       onClick={() => {
                         setSelectedId(op.id);
+                        setParamValues({});
+                        setBodyInput("{\n  \n}");
                         setExecError(null);
                         setExecResponse(null);
                       }}

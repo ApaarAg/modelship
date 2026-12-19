@@ -1,7 +1,7 @@
 /* eslint-disable */
 import { useState } from "react";
 import { useConsoleEnvironment } from "@/hooks/useConsoleEnvironment";
-import { readField, useBackendCollection } from "@/hooks/useBackendCollection";
+import { formatTimestamp, readField, useBackendCollection } from "@/hooks/useBackendCollection";
 import {
   ApiErrorBanner,
   ConsoleDataTable,
@@ -38,7 +38,14 @@ const ROLE_MATRIX: Array<{
     capabilities: [
       "All Operator permissions",
       "Create, sign, promote, and revoke immutable releases",
-      "Authorize or execute production rollbacks and manage RBAC assignments",
+      "Authorize or execute production rollbacks",
+    ],
+  },
+  {
+    role: "Admin",
+    capabilities: [
+      "All Approver permissions",
+      "Manage workspace RBAC assignments, users, and access policies",
     ],
   },
 ];
@@ -48,7 +55,9 @@ export const AccessPage = () => {
   const [authOpen, setAuthOpen] = useState(false);
 
   const usersOp = capabilities.bindings.access.list;
+  const auditOp = capabilities.bindings.audit.list;
   const usersQuery = useBackendCollection("users", usersOp);
+  const auditQuery = useBackendCollection("audit-logs", auditOp);
 
   return (
     <div className="space-y-6">
@@ -185,12 +194,71 @@ export const AccessPage = () => {
                 {
                   key: "role",
                   header: "Role",
-                  render: (r) => <StatusBadge value={readField(r, "role", "user_role")} />,
+                  render: (r) => <StatusBadge value={readField(r, "role", "roles", "user_role")} />,
                 },
                 {
                   key: "status",
                   header: "Status",
                   render: (r) => <StatusBadge value={readField(r, "status", "active")} />,
+                },
+              ]}
+            />
+          )}
+        </div>
+      )}
+
+      {/* Governance & Audit Logs */}
+      {!auditOp ? (
+        <EndpointGapState
+          featureName="Governance & Audit Logs"
+          hasBaseUrl={Boolean(config.baseUrl)}
+          reason={
+            config.baseUrl
+              ? "The connected backend OpenAPI specification does not expose an audit/governance log endpoint (e.g. GET /audit or GET /audit-logs)."
+              : undefined
+          }
+        />
+      ) : (
+        <div className="space-y-3">
+          <h2 className="font-gemunu text-[22px] font-medium text-white">Governance &amp; Audit Logs</h2>
+          <ApiErrorBanner error={auditQuery.error} onRetry={() => auditQuery.refetch()} />
+          {auditQuery.isLoading ? (
+            <TableSkeleton rows={4} />
+          ) : (
+            <ConsoleDataTable
+              rows={auditQuery.data?.items ?? []}
+              getRowKey={(r, i) => readField(r, "id", "event_id", "audit_id") + i}
+              searchPlaceholder="Search audit events by actor, action, or resource..."
+              emptyTitle="No audit events recorded"
+              emptyDescription="Governance decisions, approvals, and RBAC changes returned by the Control Plane appear here."
+              columns={[
+                {
+                  key: "action",
+                  header: "Action",
+                  mono: true,
+                  render: (r) => readField(r, "action", "event_type", "event"),
+                },
+                {
+                  key: "actor",
+                  header: "Actor",
+                  render: (r) => readField(r, "actor", "user_email", "actor_id", "user_id"),
+                },
+                {
+                  key: "resource",
+                  header: "Resource",
+                  mono: true,
+                  render: (r) => readField(r, "resource", "target", "resource_id"),
+                },
+                {
+                  key: "outcome",
+                  header: "Outcome",
+                  render: (r) => <StatusBadge value={readField(r, "outcome", "status", "decision")} />,
+                },
+                {
+                  key: "timestamp",
+                  header: "Timestamp",
+                  mono: true,
+                  render: (r) => formatTimestamp(r.created_at ?? r.timestamp),
                 },
               ]}
             />

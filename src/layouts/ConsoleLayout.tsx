@@ -18,9 +18,11 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  FileOutput,
   FlaskConical,
   KeyRound,
   LayoutDashboard,
+  ListChecks,
   LogOut,
   Menu,
   PackageCheck,
@@ -62,6 +64,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
     title: "Release Management",
     items: [
       { key: "releases", to: "/console/releases", label: "Releases", icon: PackageCheck },
+      { key: "exports", to: "/console/exports", label: "Exports", icon: FileOutput },
       { key: "deployments", to: "/console/deployments", label: "Deployments", icon: Rocket },
       { key: "rollbacks", to: "/console/rollbacks", label: "Rollbacks", icon: RotateCcw },
     ],
@@ -72,6 +75,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
       { key: "predictions", to: "/console/predictions", label: "Predictions", icon: TerminalSquare },
       { key: "monitoring", to: "/console/monitoring", label: "Monitoring", icon: Activity },
       { key: "alerts", to: "/console/alerts", label: "Alerts", icon: AlertOctagon },
+      { key: "jobs", to: "/console/jobs", label: "Jobs", icon: ListChecks },
     ],
   },
   {
@@ -90,6 +94,14 @@ const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
   },
 ];
 
+const safeDecodeSegment = (segment: string): string => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+};
+
 const resolveBreadcrumbs = (pathname: string): Array<{ label: string; to?: string }> => {
   const clean = pathname.replace(/^\/console\/?/, "");
   if (!clean) return [{ label: "Console" }, { label: "Overview" }];
@@ -107,19 +119,19 @@ const resolveBreadcrumbs = (pathname: string): Array<{ label: string; to?: strin
   }
 
   const rootKey = parts[0] as ConsoleSectionKey;
-  const rootLabel = SECTION_LABELS[rootKey] ?? parts[0];
+  const rootLabel = SECTION_LABELS[rootKey] ?? safeDecodeSegment(parts[0]);
 
   if (parts.length === 1) {
     crumbs.push({ label: rootLabel });
   } else if (parts[0] === "experiments" && parts.length >= 4 && parts[2] === "runs") {
-    const expId = decodeURIComponent(parts[1]);
-    const runId = decodeURIComponent(parts[3]);
+    const expId = safeDecodeSegment(parts[1]);
+    const runId = safeDecodeSegment(parts[3]);
     crumbs.push({ label: rootLabel, to: "/console/experiments" });
     crumbs.push({ label: expId, to: `/console/experiments/${encodeURIComponent(expId)}` });
     crumbs.push({ label: `Run ${runId}` });
   } else {
     crumbs.push({ label: rootLabel, to: `/console/${parts[0]}` });
-    crumbs.push({ label: decodeURIComponent(parts.slice(1).join("/")) });
+    crumbs.push({ label: parts.slice(1).map(safeDecodeSegment).join("/") });
   }
   return crumbs;
 };
@@ -164,8 +176,19 @@ export const ConsoleLayout = () => {
         setNoticesOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileNavOpen(false);
+        setNoticesOpen(false);
+        setProfileMenuOpen(false);
+      }
+    };
     document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 
   const breadcrumbs = resolveBreadcrumbs(location.pathname);
@@ -381,6 +404,9 @@ export const ConsoleLayout = () => {
       <AnimatePresence>
         {mobileNavOpen && (
           <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Mobile navigation"
             initial={reducedMotion ? false : { opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -652,6 +678,7 @@ export const ConsoleLayout = () => {
                     </div>
                     <div className="p-1.5 space-y-0.5">
                       <Link
+                        role="menuitem"
                         to="/console/access"
                         onClick={() => setProfileMenuOpen(false)}
                         className="flex items-center gap-2 px-3 py-2 font-geist text-[12.5px] text-white/80 hover:bg-white/[0.06] hover:text-white"
@@ -660,6 +687,7 @@ export const ConsoleLayout = () => {
                         <span>Team & Access</span>
                       </Link>
                       <Link
+                        role="menuitem"
                         to="/console/settings"
                         onClick={() => setProfileMenuOpen(false)}
                         className="flex items-center gap-2 px-3 py-2 font-geist text-[12.5px] text-white/80 hover:bg-white/[0.06] hover:text-white"
@@ -669,6 +697,7 @@ export const ConsoleLayout = () => {
                       </Link>
                       <button
                         type="button"
+                        role="menuitem"
                         onClick={() => {
                           setProfileMenuOpen(false);
                           logoutSession();

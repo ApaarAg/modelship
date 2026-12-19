@@ -1,4 +1,5 @@
 /* eslint-disable */
+import { useMemo } from "react";
 import {
   CartesianGrid,
   Line,
@@ -46,13 +47,13 @@ export const MonitoringPage = () => {
   const deploymentsOp = capabilities.bindings.deployments.list;
   const alertsOp = capabilities.bindings.alerts.list;
 
-  const metricsQ = useBackendCollection("monitoring-metrics", metricsOp);
+  const metricsQ = useBackendCollection("monitoring", metricsOp);
   const driftQ = useBackendCollection("monitoring-drift", driftOp);
   const perfQ = useBackendCollection("monitoring-perf", perfOp);
-  const deploymentsQ = useBackendCollection("monitoring-deployments", deploymentsOp);
-  const alertsQ = useBackendCollection("monitoring-alerts", alertsOp);
+  const deploymentsQ = useBackendCollection("deployments", deploymentsOp);
+  const alertsQ = useBackendCollection("alerts", alertsOp);
 
-  const series = extractSeries(metricsQ.data?.raw);
+  const series = useMemo(() => extractSeries(metricsQ.data?.raw), [metricsQ.data?.raw]);
   const lastUpdated =
     metricsQ.data?.fetchedAt ?? driftQ.data?.fetchedAt ?? deploymentsQ.data?.fetchedAt;
 
@@ -72,7 +73,22 @@ export const MonitoringPage = () => {
         />
       ) : (
         <div className="space-y-4">
-          <ApiErrorBanner error={metricsQ.error ?? driftQ.error ?? perfQ.error} />
+          <ApiErrorBanner
+            error={
+              metricsQ.error ??
+              driftQ.error ??
+              perfQ.error ??
+              deploymentsQ.error ??
+              alertsQ.error
+            }
+            onRetry={() => {
+              if (metricsQ.error) metricsQ.refetch();
+              if (driftQ.error) driftQ.refetch();
+              if (perfQ.error) perfQ.refetch();
+              if (deploymentsQ.error) deploymentsQ.refetch();
+              if (alertsQ.error) alertsQ.refetch();
+            }}
+          />
 
           {/* Panel 1: Prediction Metrics + Chart when time-series exists */}
           <section className="console-panel border border-solid border-white/16 p-5">
@@ -115,7 +131,7 @@ export const MonitoringPage = () => {
                           key={metricKey}
                           type="monotone"
                           dataKey={metricKey}
-                          stroke={idx === 0 ? "#ffffff" : idx === 1 ? "#a3a3a3" : "#6b7280"}
+                          stroke={idx === 0 ? "#22d3ee" : idx === 1 ? "#67e8f9" : "#a1a1aa"}
                           strokeWidth={1.75}
                           dot={false}
                         />

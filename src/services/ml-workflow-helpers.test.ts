@@ -8,6 +8,7 @@ import {
   extractVerificationChecklist,
   formatBytes,
   isEvaluationTerminalStatus,
+  isLowerBetterMetric,
   mapCandidateStatusDisplay,
   normalizeArtifacts,
   normalizeEvaluationJobState,
@@ -139,3 +140,13 @@ test("extractMetricSeries, sortRecords, and paginateRecords stay deterministic",
   assert.equal(paged.totalPages, 3);
   assert.equal(paged.currentPage, 2);
 });
+
+test("isLowerBetterMetric classifies loss, error, latency, and drift metrics accurately", () => {
+  for (const name of ["loss", "val_loss", "rmse", "mae", "mape", "latency_p95", "psi", "feature_drift", "fpr", "brier_score"]) {
+    assert.equal(isLowerBetterMetric(name), true, `Expected "${name}" to be lower-is-better`);
+  }
+  for (const name of ["accuracy", "f1", "roc_auc", "precision", "recall", "throughput"]) {
+    assert.equal(isLowerBetterMetric(name), false, `Expected "${name}" to be higher-is-better`);
+  }
+});
+
