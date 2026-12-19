@@ -1,7 +1,6 @@
 """Tests for Stage 4-5 Control Plane APIs: experiments, runs, models, candidates, gates, jobs."""
 
 import json
-import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -312,7 +311,7 @@ def test_experiments_models_candidates_and_gate_job_flow(tmp_path: Path) -> None
         assert ver_resp.status_code == 200
         assert ver_resp.json()["verification_passed"] is True
 
-        # 4. Async gate evaluation -> 202 + job polling
+        # 4. Async gate evaluation -> 202 (QUEUED persisted) + independent durable worker -> polling
         eval_resp = client.post(
             "/v1/candidates/cand-001/evaluate",
             headers=oh,
@@ -324,20 +323,40 @@ def test_experiments_models_candidates_and_gate_job_flow(tmp_path: Path) -> None
             },
         )
         assert eval_resp.status_code == 202, eval_resp.text
+        assert eval_resp.json()["status"] == "QUEUED"
         job_id = eval_resp.json()["job_id"]
 
-        job_state = None
-        for _ in range(50):
-            job_resp = client.get(f"/v1/jobs/{job_id}", headers=vh)
-            assert job_resp.status_code == 200
-            job_state = job_resp.json()
-            if job_state["status"] in ("SUCCEEDED", "FAILED"):
-                break
-            time.sleep(0.05)
+        # Independent durable worker executes the queued job
+        from sqlalchemy.orm import sessionmaker
 
-        assert job_state is not None
+        from modelship.control_plane.jobs import JobWorker, build_default_handler_registry
+        from modelship.deploy.db import create_db_engine
+
+        cp_state = client.app.state.cp_state  # type: ignore[attr-defined]
+        w_eng = create_db_engine(cp_state.database_url)
+        w_sf = sessionmaker(bind=w_eng, expire_on_commit=False)
+        try:
+            worker = JobWorker(
+                session_factory=w_sf,
+                registry=build_default_handler_registry(
+                    session_factory=w_sf,
+                    artifacts_dir=cp_state.artifacts_dir,
+                    data_dir=cp_state.data_dir,
+                ),
+            )
+            assert worker.run_once() == 1
+        finally:
+            w_eng.dispose()
+
+        job_resp = client.get(f"/v1/jobs/{job_id}", headers=vh)
+        assert job_resp.status_code == 200
+        job_state = job_resp.json()
         assert job_state["status"] == "SUCCEEDED", job_state
         assert job_state["result_payload"]["decision"] == "PASS"
+
+        metrics_resp = client.get("/v1/jobs/metrics", headers=vh)
+        assert metrics_resp.status_code == 200
+        assert "modelship_job_queue_depth" in metrics_resp.text
 
         # 5. Candidate and gate report reflect PASS decision
         gate_report_resp = client.get("/v1/candidates/cand-001/gate-report", headers=vh)
@@ -393,7 +412,13 @@ def test_job_orphan_recovery_and_duplicate_guard(tmp_path: Path) -> None:
         )
         assert created.status_code == 201
 
-        # Inject a RUNNING job row to simulate an in-flight worker at shutdown / crash
+        # Inject a RUNNING job with an expired worker lease to simulate a crashed worker
+        from datetime import UTC, datetime, timedelta
+
+        from sqlalchemy import update
+
+        from modelship.control_plane.db import ControlPlaneJobORM
+
         eng = create_db_engine(db_url)
         sf = sessionmaker(bind=eng, expire_on_commit=False)
         stuck = JobRepository(sf).create_job(
@@ -401,7 +426,13 @@ def test_job_orphan_recovery_and_duplicate_guard(tmp_path: Path) -> None:
             resource_id="cand-job-guard",
             actor_id="operator_user",
         )
-        JobRepository(sf).mark_running(stuck["job_id"])
+        JobRepository(sf).mark_running(stuck["job_id"], worker_id="crashed-worker")
+        with sf() as session, session.begin():
+            session.execute(
+                update(ControlPlaneJobORM)
+                .where(ControlPlaneJobORM.job_id == stuck["job_id"])
+                .values(lease_expires_at=datetime.now(tz=UTC) - timedelta(seconds=10))
+            )
         eng.dispose()
 
         # Concurrent duplicate evaluation blocked with 409 Conflict
@@ -414,7 +445,7 @@ def test_job_orphan_recovery_and_duplicate_guard(tmp_path: Path) -> None:
     finally:
         client.__exit__(None, None, None)
 
-    # Booting a fresh Control Plane instance recovers orphaned RUNNING/QUEUED jobs -> FAILED
+    # Booting a fresh Control Plane API instance preserves active/queued jobs (no destructive abort)
     restarted_app = create_control_plane_app(
         ControlPlaneSettings(
             environment="test",
@@ -426,7 +457,20 @@ def test_job_orphan_recovery_and_duplicate_guard(tmp_path: Path) -> None:
         )
     )
     with TestClient(restarted_app) as c2:
+        job_still_running = c2.get(f"/v1/jobs/{stuck['job_id']}", headers=vh)
+        assert job_still_running.status_code == 200
+        assert job_still_running.json()["status"] == "RUNNING"
+
+        # Worker lease recovery re-queues expired lease cleanly for retry
+        eng_rec = create_db_engine(db_url)
+        sf_rec = sessionmaker(bind=eng_rec, expire_on_commit=False)
+        try:
+            requeued, failed = JobRepository(sf_rec).recover_expired_leases(base_backoff_seconds=0)
+            assert (requeued, failed) == (1, 0)
+        finally:
+            eng_rec.dispose()
+
         job_after = c2.get(f"/v1/jobs/{stuck['job_id']}", headers=vh)
         assert job_after.status_code == 200
-        assert job_after.json()["status"] == "FAILED"
-        assert "restart" in (job_after.json()["error_message"] or "").lower()
+        assert job_after.json()["status"] == "QUEUED"
+        assert job_after.json()["error_code"] == "lease_expired"

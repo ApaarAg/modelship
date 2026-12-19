@@ -120,6 +120,8 @@ def test_release_cli_end_to_end_and_security(tmp_path: Path) -> None:
             str(keys_dir),
             "--output-dir",
             str(releases_dir),
+            "--trust-policy",
+            str(trust_policy),
             "--json",
         ],
     )

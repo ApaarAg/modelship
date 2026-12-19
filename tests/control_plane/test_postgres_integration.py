@@ -177,6 +177,9 @@ def test_pg_migrations_full_sequence_and_indexes(pg_db_url: str) -> None:
         "0002_monitoring_tables",
         "0003_control_plane_tables",
         "0004_control_plane_sod_and_active_deployment",
+        "0005_durable_job_queue",
+        "0006_approval_request_expiry",
+        "0007_shared_rate_limit_and_job_metrics",
     ):
         command.upgrade(cfg, rev)
 
@@ -219,10 +222,20 @@ def test_pg_migrations_full_sequence_and_indexes(pg_db_url: str) -> None:
         assert getattr(apr_cols["created_at"]["type"], "timezone", False) is True
 
         audit_cols = {c["name"]: c for c in insp.get_columns("cp_audit_logs")}
-        assert isinstance(audit_cols["details"]["type"], postgresql.JSONB)
+        assert isinstance(audit_cols["details_json"]["type"], postgresql.JSONB)
 
         # Partial unique and unique index inspection in PostgreSQL catalogs
         with eng.connect() as conn:
+            ver_len = conn.execute(
+                text(
+                    "SELECT character_maximum_length FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'alembic_version' "
+                    "AND column_name = 'version_num'"
+                )
+            ).scalar_one()
+            recorded_rev = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
             idx_rows = conn.execute(
                 text(
                     "SELECT indexname, indexdef FROM pg_indexes "
@@ -230,6 +243,8 @@ def test_pg_migrations_full_sequence_and_indexes(pg_db_url: str) -> None:
                     "AND tablename IN ('deployments', 'cp_rollback_records', 'cp_users')"
                 )
             ).fetchall()
+        assert ver_len >= 128
+        assert recorded_rev == "0007_shared_rate_limit_and_job_metrics"
         idx_map = {name: definition for name, definition in idx_rows}
         assert "uq_deployments_env_active" in idx_map
         assert "UNIQUE" in idx_map["uq_deployments_env_active"]
@@ -260,6 +275,50 @@ def test_pg_migrations_full_sequence_and_indexes(pg_db_url: str) -> None:
         assert "cp_approval_requests" in set(inspect(eng_reup).get_table_names())
     finally:
         eng_reup.dispose()
+
+
+def test_pg_upgrade_legacy_varchar32_alembic_version(pg_db_url: str) -> None:
+    """Upgrading an existing VARCHAR(32) alembic_version table to 0004 widens it safely."""
+    cfg = _alembic_cfg(pg_db_url)
+    command.upgrade(cfg, "0003_control_plane_tables")
+
+    eng = create_db_engine(pg_db_url)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(32)")
+            )
+            legacy_len = conn.execute(
+                text(
+                    "SELECT character_maximum_length FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'alembic_version' "
+                    "AND column_name = 'version_num'"
+                )
+            ).scalar_one()
+        assert legacy_len == 32
+    finally:
+        eng.dispose()
+
+    command.upgrade(cfg, "head")
+
+    eng_after = create_db_engine(pg_db_url)
+    try:
+        with eng_after.connect() as conn:
+            new_len = conn.execute(
+                text(
+                    "SELECT character_maximum_length FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'alembic_version' "
+                    "AND column_name = 'version_num'"
+                )
+            ).scalar_one()
+            recorded = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+        assert new_len >= 128
+        assert recorded == "0007_shared_rate_limit_and_job_metrics"
+    finally:
+        eng_after.dispose()
+
+    command.downgrade(cfg, "0002_monitoring_tables")
+    command.upgrade(cfg, "head")
 
 
 def test_pg_concurrent_deployment_activation_and_tx_rollback(pg_db_url: str) -> None:
@@ -352,24 +411,28 @@ def test_pg_approval_sod_and_concurrent_rollback_claims(pg_db_url: str, tmp_path
         )
         meta_repo.upsert_candidate(
             candidate_id="cand-pg",
-            run_id=None,
             model_id="mdl-pg",
+            run_id=None,
+            model_version="1.0.0",
             architecture="resnet18",
-            artifact_sha256="c" * 64,
+            framework="pytorch",
+            checkpoint_sha256="c" * 64,
+            manifest_sha256="f" * 64,
+            artifact_uri="artifact://candidates/cand-pg",
             verification_passed=True,
             gate_decision="PASS",
-            artifact_uri="artifact://candidates/cand-pg",
-            metadata_payload={},
+            model_metadata_payload={},
         )
         meta_repo.upsert_release(
             release_id="rel-pg-1",
-            release_version="1.0.0",
             candidate_id="cand-pg",
             model_id="mdl-pg",
+            release_version="1.0.0",
             status="ACTIVE",
             receipt_sha256="d" * 64,
+            artifact_sha256="c" * 64,
             artifact_uri="artifact://releases/rel-pg-1",
-            record_payload={},
+            receipt_payload={},
         )
 
         deploy_repo.create_deployment(
@@ -539,5 +602,176 @@ def test_pg_foreign_keys_enforced(pg_db_url: str) -> None:
                 requested_by_username="op_user",
                 reason="Orphan FK check",
             )
+    finally:
+        eng.dispose()
+
+
+def test_pg_concurrent_durable_job_claiming_idempotency_and_lease_recovery(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PostgreSQL SKIP LOCKED claiming, idempotency, and crashed-worker recovery."""
+    from datetime import timedelta
+
+    from sqlalchemy import select, update
+
+    from modelship.control_plane.db import ControlPlaneJobORM
+    from modelship.control_plane.jobs import JobHandlerRegistry, JobWorker, WorkerConfig
+    from modelship.control_plane.repositories.job_repo import JobRepository
+
+    run_migrations(pg_db_url)
+    eng = create_db_engine(pg_db_url)
+    sf = sessionmaker(bind=eng, expire_on_commit=False)
+    repo = JobRepository(sf)
+    try:
+        payload = {
+            "candidate_id": "cand-pg-job",
+            "gate_config": {},
+            "device": "cpu",
+            "batch_size": 8,
+            "num_workers": 0,
+            "measure_latency": False,
+            "actor_id": "usr-op",
+            "actor_role": "operator",
+            "request_id": "req-pg-1",
+        }
+        # 1. Concurrent idempotency_key creation yields exactly one job_id
+        idem_barrier = threading.Barrier(2, timeout=BARRIER_TIMEOUT_SECONDS)
+
+        def _create_idem() -> str:
+            r = JobRepository(sf)
+            idem_barrier.wait()
+            return str(
+                r.create_job(
+                    job_type="candidate_gate_evaluation",
+                    resource_id="cand-pg-job",
+                    actor_id="usr-op",
+                    payload=payload,
+                    idempotency_key="pg-idem-001",
+                )["job_id"]
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_a = pool.submit(_create_idem)
+            f_b = pool.submit(_create_idem)
+            id_a = f_a.result()
+            id_b = f_b.result()
+        assert id_a == id_b
+
+        # 1b. Guarded active-job fallback: miss idempotency-key lookup once before seeing active job
+        from sqlalchemy.orm import Session as SASession
+
+        first_guarded = repo.create_job(
+            job_type="candidate_gate_evaluation",
+            resource_id="cand-pg-guarded",
+            actor_id="usr-op",
+            payload={**payload, "candidate_id": "cand-pg-guarded"},
+            idempotency_key="pg-idem-guarded-1",
+            reject_if_active=True,
+        )
+        orig_scalars = SASession.scalars
+        missed_once = False
+
+        class _EmptyFirst:
+            def first(self) -> None:
+                return None
+
+        def _miss_first_idem_lookup(self: SASession, statement: object, *a: object, **kw: object):
+            nonlocal missed_once
+            if not missed_once and "idempotency_key" in str(statement):
+                missed_once = True
+                return _EmptyFirst()
+            return orig_scalars(self, statement, *a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(SASession, "scalars", _miss_first_idem_lookup)
+            with pytest.raises(ConflictError) as exc_info:
+                repo.create_job(
+                    job_type="candidate_gate_evaluation",
+                    resource_id="cand-pg-guarded",
+                    actor_id="usr-op",
+                    payload={**payload, "candidate_id": "cand-pg-guarded"},
+                    idempotency_key="pg-idem-guarded-1",
+                    reject_if_active=True,
+                )
+        assert missed_once is True
+        assert str(exc_info.value.details["job_id"]) == str(first_guarded["job_id"])
+
+        # Mark guarded job SUCCEEDED so it does not compete in the worker claim test below
+        with sf() as session, session.begin():
+            session.execute(
+                update(ControlPlaneJobORM)
+                .where(ControlPlaneJobORM.job_id == str(first_guarded["job_id"]))
+                .values(status="SUCCEEDED")
+            )
+
+        # Add a second distinct job so 3 workers compete over 2 queued jobs
+        j2 = repo.create_job(
+            job_type="candidate_gate_evaluation",
+            resource_id="cand-pg-job-2",
+            actor_id="usr-op",
+            payload={**payload, "candidate_id": "cand-pg-job-2"},
+        )
+
+        # 2a. Explicit SKIP LOCKED proof: hold lock on id_a; worker claims j2 before unlock
+        def _claim_worker(wid: str) -> str | None:
+            r = JobRepository(sf)
+            claim_barrier.wait()
+            claimed = r.claim_next_job(worker_id=wid, lease_seconds=30.0)
+            return str(claimed["job_id"]) if claimed is not None else None
+
+        with sf() as lock_session, lock_session.begin():
+            locked_row = lock_session.execute(
+                select(ControlPlaneJobORM)
+                .where(ControlPlaneJobORM.job_id == id_a)
+                .with_for_update()
+            ).scalar_one()
+            assert locked_row.job_id == id_a
+            claim_barrier = threading.Barrier(1, timeout=BARRIER_TIMEOUT_SECONDS)
+            claimed_while_locked = _claim_worker("pg-w-lock-check")
+            assert claimed_while_locked == str(j2["job_id"])
+
+        # Reset j2 to QUEUED for the 3-worker concurrent barrier claim check
+        with sf() as session, session.begin():
+            session.execute(
+                update(ControlPlaneJobORM)
+                .where(ControlPlaneJobORM.job_id == str(j2["job_id"]))
+                .values(status="QUEUED", worker_id=None, lease_expires_at=None, attempt_count=0)
+            )
+
+        # 2b. 3 concurrent workers claim atomically via SELECT FOR UPDATE SKIP LOCKED
+        claim_barrier = threading.Barrier(3, timeout=BARRIER_TIMEOUT_SECONDS)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            c_futs = [pool.submit(_claim_worker, f"pg-w-{idx}") for idx in range(3)]
+            claimed_ids = [f.result() for f in c_futs]
+
+        winners = [cid for cid in claimed_ids if cid is not None]
+        assert len(winners) == 2
+        assert set(winners) == {id_a, str(j2["job_id"])}
+
+        # 3. Crash simulation: expire lease for id_a -> another worker recovers & completes
+        with sf() as session, session.begin():
+            session.execute(
+                update(ControlPlaneJobORM)
+                .where(ControlPlaneJobORM.job_id == id_a)
+                .values(lease_expires_at=datetime.now(tz=UTC) - timedelta(seconds=10))
+            )
+
+        reg = JobHandlerRegistry()
+        reg.register("candidate_gate_evaluation", lambda p: {"ok": p["candidate_id"]})
+        recovery_worker = JobWorker(
+            session_factory=sf,
+            registry=reg,
+            config=WorkerConfig(
+                worker_id="pg-recovery",
+                concurrency=1,
+                base_backoff_seconds=0.0,
+            ),
+        )
+        assert recovery_worker.run_once() == 1
+        final_a = repo.get_job(id_a)
+        assert final_a is not None
+        assert final_a["status"] == "SUCCEEDED"
+        assert final_a["attempt_count"] == 2
     finally:
         eng.dispose()
