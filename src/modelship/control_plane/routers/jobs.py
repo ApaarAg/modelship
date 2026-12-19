@@ -1,14 +1,28 @@
-"""Background job inspection REST routes."""
+"""Background job inspection and Prometheus metrics REST routes."""
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 
+from modelship.control_plane.jobs.metrics import format_prometheus_snapshot
 from modelship.control_plane.schemas.candidates import JobResponse
 from modelship.control_plane.security.authorization import AuthenticatedActor, require_permission
 from modelship.control_plane.security.permissions import Permission
 from modelship.control_plane.services.factory import get_job_service
 from modelship.control_plane.services.job_service import JobService
+from modelship.monitor.metrics import PROMETHEUS_CONTENT_TYPE
 
 router = APIRouter(prefix="/v1/jobs", tags=["jobs"])
+
+
+@router.get("/metrics")
+def get_job_metrics(
+    _: AuthenticatedActor = Depends(require_permission(Permission.CANDIDATES_READ)),  # noqa: B008
+    service: JobService = Depends(get_job_service),  # noqa: B008
+) -> Response:
+    """Expose bounded-label Prometheus job queue metrics computed from shared DB state."""
+    return Response(
+        content=format_prometheus_snapshot(service.get_metrics_snapshot()),
+        media_type=PROMETHEUS_CONTENT_TYPE,
+    )
 
 
 @router.get("", response_model=list[JobResponse])

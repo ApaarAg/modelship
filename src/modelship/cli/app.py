@@ -16,6 +16,7 @@ from modelship.cli.model_cmd import model_app
 from modelship.cli.monitor_cmd import monitor_app
 from modelship.cli.release_cmd import release_app
 from modelship.cli.train_cmd import train_app
+from modelship.cli.worker_cmd import worker_app
 from modelship.version import __version__
 
 app = typer.Typer(
@@ -34,6 +35,7 @@ app.add_typer(release_app, name="release")
 app.add_typer(export_app, name="export")
 app.add_typer(deploy_app, name="deploy")
 app.add_typer(monitor_app, name="monitor")
+app.add_typer(worker_app, name="worker")
 
 
 @app.command()

@@ -4,12 +4,14 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -341,7 +343,7 @@ class ControlPlaneRollbackORM(Base):
 
 
 class ControlPlaneJobORM(Base):
-    """Lightweight DB-backed background job state for long-running Control Plane actions."""
+    """Durable PostgreSQL-backed job queue with leases, retries, and idempotency."""
 
     __tablename__ = "cp_background_jobs"
     __table_args__ = (
@@ -349,19 +351,41 @@ class ControlPlaneJobORM(Base):
             "status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED')",
             name="ck_cp_jobs_status",
         ),
+        CheckConstraint("attempt_count >= 0", name="ck_cp_jobs_attempt_nonneg"),
+        CheckConstraint("max_attempts >= 1", name="ck_cp_jobs_max_attempts_pos"),
         Index("ix_cp_jobs_resource_status", "resource_id", "status"),
+        Index("ix_cp_jobs_claimable", "status", "scheduled_at"),
+        Index("ix_cp_jobs_lease_expires", "status", "lease_expires_at"),
+        Index(
+            "uq_cp_jobs_idempotency_key",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
     )
 
     job_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     job_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     resource_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(_JSON_VARIANT, nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     actor_id: Mapped[str] = mapped_column(String(128), nullable=False)
     result_payload: Mapped[dict[str, Any] | None] = mapped_column(_JSON_VARIANT, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text(), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer(), nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer(), nullable=False, default=3)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 class ControlPlaneAuditLogORM(Base):
@@ -422,4 +446,37 @@ class ControlPlaneApprovalRequestORM(Base):
     status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     consumed_resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), index=True, nullable=False
+    )
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ControlPlaneRateLimitEventORM(Base):
+    """Shared sliding-window rate-limit event log for multi-replica enforcement."""
+
+    __tablename__ = "cp_rate_limit_events"
+    __table_args__ = (Index("ix_cp_rate_limit_bucket_created", "bucket_key", "created_at"),)
+
+    event_id: Mapped[int] = mapped_column(
+        Integer().with_variant(BigInteger(), "postgresql"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    bucket_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ControlPlaneJobMetricCounterORM(Base):
+    """Shared monotonic counters for durable job events across multiple workers."""
+
+    __tablename__ = "cp_job_metric_counters"
+
+    metric_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    label_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    value: Mapped[int] = mapped_column(
+        Integer().with_variant(BigInteger(), "postgresql"),
+        nullable=False,
+        default=0,
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

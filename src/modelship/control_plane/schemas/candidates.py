@@ -81,8 +81,17 @@ class JobResponse(BaseModel):
     resource_id: str
     status: str
     actor_id: str
+    payload: dict[str, Any] = Field(default_factory=dict)
     result_payload: dict[str, Any] | None = None
+    error_code: str | None = None
     error_message: str | None = None
+    attempt_count: int = 0
+    max_attempts: int = 3
     created_at: str
+    scheduled_at: str | None = None
     started_at: str | None = None
     completed_at: str | None = None
+    worker_id: str | None = None
+    lease_expires_at: str | None = None
+    heartbeat_at: str | None = None
+    idempotency_key: str | None = None

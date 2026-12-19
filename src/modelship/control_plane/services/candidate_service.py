@@ -6,6 +6,7 @@ from typing import Any
 from modelship.candidate.packager import create_candidate_from_run
 from modelship.candidate.verifier import verify_candidate
 from modelship.contracts import DatasetMetadata, ModelMetadata, PreprocessSpec
+from modelship.control_plane.jobs.schemas import CandidateGateJobPayload
 from modelship.control_plane.pagination import (
     PaginatedResponse,
     PaginationParams,
@@ -211,12 +212,25 @@ class CandidateService:
                 "quality_decision": decision_obj.model_dump(mode="json"),
             }
 
+        job_payload = CandidateGateJobPayload(
+            candidate_id=safe_id,
+            gate_config=gate_cfg.model_dump(mode="json"),
+            device=payload.device,
+            batch_size=payload.batch_size,
+            num_workers=payload.num_workers,
+            measure_latency=payload.measure_latency,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            request_id=request_id,
+        ).model_dump(mode="json")
+
         if not payload.async_mode:
             try:
                 return self._jobs.run_inline(
                     job_type="candidate_gate_evaluation",
                     resource_id=safe_id,
                     actor_id=actor_id,
+                    payload=job_payload,
                     task=_execute,
                     reject_if_active=True,
                 )
@@ -233,10 +247,10 @@ class CandidateService:
                 )
                 raise
 
-        return self._jobs.submit(
+        return self._jobs.enqueue(
             job_type="candidate_gate_evaluation",
             resource_id=safe_id,
             actor_id=actor_id,
-            task=_execute,
+            payload=job_payload,
             reject_if_active=True,
         )

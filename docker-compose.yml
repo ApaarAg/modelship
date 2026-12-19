@@ -123,6 +123,32 @@ services:
       - "${MODELSHIP_CP_PORT:-8001}:8001"
     volumes:
       - "./.modelship:/app/.modelship"
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.control_plane
+    profiles: ["control-plane"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["mship", "worker", "run"]
+    environment:
+      MODELSHIP_CP_ENVIRONMENT: ${MODELSHIP_CP_ENVIRONMENT:-development}
+      MODELSHIP_CP_DATABASE_URL: ${MODELSHIP_CP_DATABASE_URL:-postgresql+psycopg://modelship:modelship_local_dev_pw@postgres:5432/modelship_deploy}
+      MODELSHIP_CP_WORK_DIR: /app/.modelship
+      MODELSHIP_CP_ARTIFACTS_DIR: /app/.modelship/artifacts
+      MODELSHIP_CP_DATA_DIR: /app/.modelship/data
+      MODELSHIP_WORKER_CONCURRENCY: ${MODELSHIP_WORKER_CONCURRENCY:-2}
+      MODELSHIP_WORKER_POLL_INTERVAL: ${MODELSHIP_WORKER_POLL_INTERVAL:-0.5}
+      MODELSHIP_WORKER_LEASE_SECONDS: ${MODELSHIP_WORKER_LEASE_SECONDS:-60}
+      MODELSHIP_WORKER_HEARTBEAT_SECONDS: ${MODELSHIP_WORKER_HEARTBEAT_SECONDS:-15}
+    volumes:
+      - "./.modelship:/app/.modelship"
+    healthcheck:
+      disable: true
+    restart: unless-stopped
 
 volumes:
   modelship_pgdata:
