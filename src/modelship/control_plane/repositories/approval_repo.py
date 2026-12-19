@@ -1,14 +1,20 @@
 """Transactional repository for server-managed SoD approval requests."""
 
 import uuid
+from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from modelship.control_plane.db import ControlPlaneApprovalRequestORM
-from modelship.control_plane.repositories.helpers import to_utc_iso, utc_now
+from modelship.control_plane.repositories.helpers import (
+    execute_paginated_select,
+    parse_utc_dt,
+    to_utc_iso,
+    utc_now,
+)
 from modelship.exceptions import (
     AuthorizationError,
     ConflictError,
@@ -29,12 +35,13 @@ def _row_to_approval(row: ControlPlaneApprovalRequestORM) -> dict[str, Any]:
         "status": row.status,
         "consumed_resource_id": row.consumed_resource_id,
         "created_at": to_utc_iso(row.created_at) or "",
+        "expires_at": to_utc_iso(row.expires_at),
         "consumed_at": to_utc_iso(row.consumed_at),
     }
 
 
 class ApprovalRequestRepository:
-    """Persists single-use approval requests binding requester identity server-side."""
+    """Persists single-use, expiring approval requests binding requester identity server-side."""
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
@@ -48,9 +55,11 @@ class ApprovalRequestRepository:
         requested_by_user_id: str,
         requested_by_username: str,
         reason: str,
+        ttl_seconds: int = 86400,
     ) -> dict[str, Any]:
         req_id = f"apr_{uuid.uuid4().hex[:14]}"
         now = utc_now()
+        expires_at = now + timedelta(seconds=max(60, int(ttl_seconds)))
         try:
             with self._session_factory() as session, session.begin():
                 row = ControlPlaneApprovalRequestORM(
@@ -64,6 +73,7 @@ class ApprovalRequestRepository:
                     status="PENDING",
                     consumed_resource_id=None,
                     created_at=now,
+                    expires_at=expires_at,
                     consumed_at=None,
                 )
                 session.add(row)
@@ -72,6 +82,46 @@ class ApprovalRequestRepository:
         except SQLAlchemyError as exc:
             raise PersistenceError(
                 f"Failed creating approval request: {type(exc).__name__}"
+            ) from exc
+
+    def list_requests(
+        self,
+        *,
+        action_type: str | None = None,
+        status: str | None = None,
+        target_release_id: str | None = None,
+        target_environment: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        sort_order: str = "desc",
+    ) -> tuple[list[dict[str, Any]], int]:
+        """List server-managed approval requests with optional filters."""
+        try:
+            with self._session_factory() as session:
+                stmt = select(ControlPlaneApprovalRequestORM)
+                if action_type:
+                    stmt = stmt.where(ControlPlaneApprovalRequestORM.action_type == action_type)
+                if status:
+                    stmt = stmt.where(ControlPlaneApprovalRequestORM.status == status)
+                if target_release_id:
+                    stmt = stmt.where(
+                        ControlPlaneApprovalRequestORM.target_release_id == target_release_id
+                    )
+                if target_environment:
+                    stmt = stmt.where(
+                        ControlPlaneApprovalRequestORM.target_environment == target_environment
+                    )
+                order_col = (
+                    ControlPlaneApprovalRequestORM.created_at.asc()
+                    if sort_order == "asc"
+                    else ControlPlaneApprovalRequestORM.created_at.desc()
+                )
+                stmt = stmt.order_by(order_col)
+                rows, total = execute_paginated_select(session, stmt, limit=limit, offset=offset)
+                return [_row_to_approval(r) for r in rows], total
+        except SQLAlchemyError as exc:
+            raise PersistenceError(
+                f"Failed listing approval requests: {type(exc).__name__}"
             ) from exc
 
     def validate_request_for_approval(
@@ -85,7 +135,8 @@ class ApprovalRequestRepository:
         approver_username: str,
         require_distinct_actor: bool,
     ) -> dict[str, Any]:
-        """Validate request eligibility and actor separation before authorization creation."""
+        """Validate request eligibility, expiry, and actor separation before approval."""
+        now = utc_now()
         try:
             with self._session_factory() as session:
                 row = session.get(ControlPlaneApprovalRequestORM, request_id)
@@ -98,6 +149,11 @@ class ApprovalRequestRepository:
                     raise ConflictError(
                         f"Approval request '{request_id}' is already {row.status}.",
                         details={"approval_request_id": request_id, "status": row.status},
+                    )
+                if parse_utc_dt(row.expires_at) <= now:
+                    raise ConflictError(
+                        f"Approval request '{request_id}' has expired.",
+                        details={"approval_request_id": request_id},
                     )
                 if (
                     row.action_type != action_type
@@ -129,43 +185,72 @@ class ApprovalRequestRepository:
                 f"Failed validating approval request '{request_id}': {type(exc).__name__}"
             ) from exc
 
+    def _mark_consumed_in_session(
+        self,
+        session: Session,
+        request_id: str,
+        *,
+        consumed_resource_id: str,
+        now: Any,
+    ) -> dict[str, Any]:
+        stmt = (
+            update(ControlPlaneApprovalRequestORM)
+            .where(
+                ControlPlaneApprovalRequestORM.request_id == request_id,
+                ControlPlaneApprovalRequestORM.status == "PENDING",
+                ControlPlaneApprovalRequestORM.expires_at > now,
+            )
+            .values(
+                status="CONSUMED",
+                consumed_resource_id=consumed_resource_id,
+                consumed_at=now,
+            )
+        )
+        res = session.execute(stmt)
+        if res.rowcount == 0:
+            existing = session.get(ControlPlaneApprovalRequestORM, request_id)
+            if existing is None:
+                raise ResourceNotFoundError(
+                    f"Approval request '{request_id}' was not found.",
+                    details={"approval_request_id": request_id},
+                )
+            if parse_utc_dt(existing.expires_at) <= now and existing.status == "PENDING":
+                raise ConflictError(
+                    f"Approval request '{request_id}' has expired.",
+                    details={"approval_request_id": request_id},
+                )
+            raise ConflictError(
+                f"Approval request '{request_id}' is already {existing.status}.",
+                details={"approval_request_id": request_id, "status": existing.status},
+            )
+        updated = session.get(ControlPlaneApprovalRequestORM, request_id)
+        assert updated is not None
+        return _row_to_approval(updated)
+
     def mark_consumed(
         self,
         request_id: str,
         *,
         consumed_resource_id: str,
+        session: Session | None = None,
     ) -> dict[str, Any]:
-        """Atomically consume a PENDING approval request so it cannot be replayed."""
+        """Atomically consume a non-expired PENDING approval request."""
         now = utc_now()
         try:
-            with self._session_factory() as session, session.begin():
-                stmt = (
-                    update(ControlPlaneApprovalRequestORM)
-                    .where(
-                        ControlPlaneApprovalRequestORM.request_id == request_id,
-                        ControlPlaneApprovalRequestORM.status == "PENDING",
-                    )
-                    .values(
-                        status="CONSUMED",
-                        consumed_resource_id=consumed_resource_id,
-                        consumed_at=now,
-                    )
+            if session is not None:
+                return self._mark_consumed_in_session(
+                    session,
+                    request_id,
+                    consumed_resource_id=consumed_resource_id,
+                    now=now,
                 )
-                res = session.execute(stmt)
-                if res.rowcount == 0:
-                    existing = session.get(ControlPlaneApprovalRequestORM, request_id)
-                    if existing is None:
-                        raise ResourceNotFoundError(
-                            f"Approval request '{request_id}' was not found.",
-                            details={"approval_request_id": request_id},
-                        )
-                    raise ConflictError(
-                        f"Approval request '{request_id}' is already {existing.status}.",
-                        details={"approval_request_id": request_id, "status": existing.status},
-                    )
-                updated = session.get(ControlPlaneApprovalRequestORM, request_id)
-                assert updated is not None
-                return _row_to_approval(updated)
+            with self._session_factory() as own_session, own_session.begin():
+                return self._mark_consumed_in_session(
+                    own_session,
+                    request_id,
+                    consumed_resource_id=consumed_resource_id,
+                    now=now,
+                )
         except (ResourceNotFoundError, ConflictError):
             raise
         except SQLAlchemyError as exc:

@@ -3,7 +3,6 @@
 import os
 import secrets
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from modelship.config import load_config
 from modelship.control_plane.config import ControlPlaneSettings
+from modelship.control_plane.jobs.metrics import JobMetricsRegistry
 from modelship.control_plane.security.rate_limit import SlidingWindowRateLimiter
 from modelship.deploy.db import create_db_engine
 from modelship.exceptions import PersistenceError
@@ -40,7 +40,7 @@ class ControlPlaneState:
         self.session_factory: sessionmaker[Session] | None = None
         self._runtime_jwt_secret: str = self._init_jwt_secret(settings)
         self.rate_limiter = SlidingWindowRateLimiter()
-        self.job_executor: ThreadPoolExecutor | None = None
+        self.job_metrics = JobMetricsRegistry()
         self.rollback_lock = threading.Lock()
         self.runtime_controller: Any | None = None
 
@@ -67,28 +67,13 @@ class ControlPlaneState:
         return self._runtime_jwt_secret
 
     def startup(self) -> None:
-        """Initialize DB session factory, recover interrupted jobs, and start job pool."""
+        """Initialize DB session factory cleanly (workers manage their own job leases)."""
         if self.database_url:
             self.engine = create_db_engine(self.database_url)
             self.session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
-            try:
-                if inspect(self.engine).has_table("cp_background_jobs"):
-                    from modelship.control_plane.repositories.job_repo import JobRepository
-
-                    JobRepository(self.session_factory).fail_orphaned_jobs()
-            except SQLAlchemyError:
-                pass
-        if self.job_executor is None:
-            self.job_executor = ThreadPoolExecutor(
-                max_workers=self.settings.job_max_workers,
-                thread_name_prefix="modelship-cp-job",
-            )
 
     def shutdown(self) -> None:
-        """Dispose DB connections and wait for background workers on shutdown."""
-        if self.job_executor is not None:
-            self.job_executor.shutdown(wait=True)
-            self.job_executor = None
+        """Dispose DB connections cleanly on shutdown."""
         if self.engine is not None:
             self.engine.dispose()
             self.engine = None
@@ -145,6 +130,7 @@ def enforce_auth_rate_limit(
         f"auth:{client_host}:{request.url.path}",
         limit=state.settings.auth_rate_limit_requests,
         window_seconds=state.settings.auth_rate_limit_window_seconds,
+        session_factory=state.session_factory,
     )
 
 
@@ -158,4 +144,5 @@ def enforce_write_rate_limit(
         f"write:{client_host}",
         limit=state.settings.write_rate_limit_requests,
         window_seconds=state.settings.write_rate_limit_window_seconds,
+        session_factory=state.session_factory,
     )

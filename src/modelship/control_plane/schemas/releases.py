@@ -41,6 +41,7 @@ class ApprovalRequestItem(BaseModel):
     status: str
     consumed_resource_id: str | None = None
     created_at: str
+    expires_at: str | None = None
     consumed_at: str | None = None
 
 

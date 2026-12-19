@@ -94,7 +94,13 @@ class ControlPlaneRequestMiddleware:
                             f"({self.max_request_bytes} bytes)."
                         ),
                     ).model_dump(mode="python"),
-                    headers={"X-Request-ID": req_id},
+                    headers={
+                        "X-Request-ID": req_id,
+                        "X-Content-Type-Options": "nosniff",
+                        "X-Frame-Options": "DENY",
+                        "Referrer-Policy": "no-referrer",
+                        "Cache-Control": "no-store",
+                    },
                 )
                 await resp(scope, receive, send)
                 return
@@ -117,7 +123,15 @@ class ControlPlaneRequestMiddleware:
         async def _send_with_request_id(message: Message) -> None:
             if message["type"] == "http.response.start":
                 raw_headers = list(message.get("headers", []))
-                raw_headers.append((b"x-request-id", req_id.encode("ascii")))
+                raw_headers.extend(
+                    [
+                        (b"x-request-id", req_id.encode("ascii")),
+                        (b"x-content-type-options", b"nosniff"),
+                        (b"x-frame-options", b"DENY"),
+                        (b"referrer-policy", b"no-referrer"),
+                        (b"cache-control", b"no-store"),
+                    ]
+                )
                 message["headers"] = raw_headers
             await send(message)
 
@@ -131,7 +145,13 @@ class ControlPlaneRequestMiddleware:
                     error_code="payload_too_large",
                     message=str(exc),
                 ).model_dump(mode="python"),
-                headers={"X-Request-ID": req_id},
+                headers={
+                    "X-Request-ID": req_id,
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Referrer-Policy": "no-referrer",
+                    "Cache-Control": "no-store",
+                },
             )
             await resp(scope, receive, send)
 

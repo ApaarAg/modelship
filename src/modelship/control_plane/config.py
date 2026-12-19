@@ -58,6 +58,7 @@ class ControlPlaneSettings(BaseSettings):
     # Server-controlled authorization & separation-of-duties (SoD) policy
     authorization_policy_mode: Literal["solo", "team"] = "team"
     require_distinct_approver: bool = True
+    approval_request_ttl_seconds: int = Field(default=86400, ge=60, le=30 * 86400)
 
     @field_validator(
         "work_dir",
@@ -106,17 +107,69 @@ class ControlPlaneSettings(BaseSettings):
             raise ValueError(
                 "Wildcard CORS origin '*' is forbidden when cors_allow_credentials=True."
             )
+        _placeholder_secrets = {
+            "replace-with-random-32plus-char-control-plane-secret",
+            "dev-only-control-plane-jwt-secret-32chars!",
+            "changeme-changeme-changeme-changeme",
+            "secret-secret-secret-secret-secret",
+            "password-password-password-password",
+            "modelship_local_dev_pw",
+        }
+        _placeholder_db_passwords = {
+            "modelship_local_dev_pw",
+            "changeme",
+            "password",
+            "postgres",
+        }
+        for origin in self.cors_origins:
+            if origin == "*":
+                continue
+            if not (origin.startswith("http://") or origin.startswith("https://")):
+                raise ValueError(f"CORS origin {origin!r} must use http:// or https:// scheme.")
+            if "*" in origin:
+                raise ValueError(f"Wildcard CORS origin {origin!r} is not allowed.")
         if self.environment in ("staging", "production"):
             if self.jwt_secret is None and self.jwt_secret_file is None:
                 raise ValueError(
                     "MODELSHIP_CP_JWT_SECRET or MODELSHIP_CP_JWT_SECRET_FILE is required in "
                     f"{self.environment!r} environment."
                 )
+            if (
+                self.jwt_secret is None
+                and self.jwt_secret_file is not None
+                and not self.jwt_secret_file.is_file()
+            ):
+                raise ValueError("MODELSHIP_CP_JWT_SECRET_FILE does not exist or is not a file.")
             resolved_secret = self.resolve_jwt_secret(allow_dev_ephemeral=False)
             if len(resolved_secret) < 32:
                 raise ValueError("JWT secret must be at least 32 characters in staging/production.")
-        if self.authorization_policy_mode == "team" and self.require_distinct_approver is False:
-            object.__setattr__(self, "require_distinct_approver", False)
+            if resolved_secret in _placeholder_secrets:
+                raise ValueError(
+                    "Placeholder JWT secret is forbidden in staging/production; "
+                    "configure a unique high-entropy secret."
+                )
+            if len(set(resolved_secret)) < 6:
+                raise ValueError(
+                    "Low-entropy JWT secret is forbidden in staging/production; "
+                    "configure a unique high-entropy secret."
+                )
+            if self.authorization_policy_mode == "team" and not self.require_distinct_approver:
+                raise ValueError(
+                    "Team authorization policy requires require_distinct_approver=True in "
+                    f"{self.environment!r} environment."
+                )
+        if self.environment == "production" and self.database_url:
+            from sqlalchemy.engine import make_url
+
+            try:
+                parsed_db = make_url(self.database_url)
+            except Exception as exc:
+                raise ValueError("Invalid MODELSHIP_CP_DATABASE_URL format.") from exc
+            if parsed_db.password and parsed_db.password in _placeholder_db_passwords:
+                raise ValueError(
+                    "Placeholder database password is forbidden in production; "
+                    "configure a strong unique database credential."
+                )
         return self
 
     def resolve_jwt_secret(self, *, allow_dev_ephemeral: bool = False) -> str:

@@ -107,6 +107,7 @@ class RollbackService:
         runtime_controller: RuntimeController | None = None,
         approval_repo: ApprovalRequestRepository | None = None,
         authorization_policy: AuthorizationPolicy | None = None,
+        approval_ttl_seconds: int = 86400,
     ) -> None:
         self._repo = rollback_repo
         self._meta = metadata_repo
@@ -123,6 +124,7 @@ class RollbackService:
             mode="team",
             require_distinct_approver=True,
         )
+        self._approval_ttl_seconds = max(60, int(approval_ttl_seconds))
 
     def _authoritative_active_override(
         self, environment: str
@@ -215,6 +217,7 @@ class RollbackService:
             requested_by_user_id=actor_id,
             requested_by_username=actor_username,
             reason=payload.reason,
+            ttl_seconds=self._approval_ttl_seconds,
         )
         self._audit.record(
             actor_id=actor_id,
@@ -232,6 +235,34 @@ class RollbackService:
             },
         )
         return row
+
+    def list_rollback_requests(
+        self,
+        *,
+        status: str | None = None,
+        target_release_id: str | None = None,
+        environment: str | None = None,
+        pagination: PaginationParams,
+    ) -> PaginatedResponse[dict[str, Any]]:
+        if self._approval_repo is None:
+            return build_paginated_response(
+                items=[], limit=pagination.limit, offset=pagination.offset, total=0
+            )
+        rows, total = self._approval_repo.list_requests(
+            action_type="ROLLBACK",
+            status=status,
+            target_release_id=target_release_id,
+            target_environment=environment,
+            limit=pagination.limit,
+            offset=pagination.offset,
+            sort_order=pagination.sort_order,
+        )
+        return build_paginated_response(
+            items=rows,
+            limit=pagination.limit,
+            offset=pagination.offset,
+            total=total,
+        )
 
     def authorize_rollback(
         self,
@@ -289,24 +320,32 @@ class RollbackService:
             active_release_override=self._authoritative_active_override(payload.target_environment),
         )
         rb_file = self._store.releases_root / "rollbacks" / f"{rb_obj.rollback_id}.json"
-        sha = hashlib.sha256(rb_file.read_bytes()).hexdigest()
-        row = self._repo.create_authorization_record(
-            rollback_id=rb_obj.rollback_id,
-            target_environment=rb_obj.target_environment,
-            current_active_release_id=rb_obj.current_active_release_id,
-            target_release_id=rb_obj.target_release_id,
-            requested_by=rb_obj.requested_by,
-            approved_by=rb_obj.approved_by,
-            reason=rb_obj.reason,
-            authorization_sha256=sha,
-            payload=rb_obj.model_dump(mode="json"),
-            authorized_at=rb_obj.authorized_at,
-        )
-        if approval_req is not None and self._approval_repo is not None:
-            self._approval_repo.mark_consumed(
-                str(approval_req["request_id"]),
-                consumed_resource_id=rb_obj.rollback_id,
-            )
+        try:
+            sha = hashlib.sha256(rb_file.read_bytes()).hexdigest()
+            with self._repo._session_factory() as session, session.begin():
+                if approval_req is not None and self._approval_repo is not None:
+                    self._approval_repo.mark_consumed(
+                        str(approval_req["request_id"]),
+                        consumed_resource_id=rb_obj.rollback_id,
+                        session=session,
+                    )
+                row = self._repo.create_authorization_record(
+                    rollback_id=rb_obj.rollback_id,
+                    target_environment=rb_obj.target_environment,
+                    current_active_release_id=rb_obj.current_active_release_id,
+                    target_release_id=rb_obj.target_release_id,
+                    requested_by=rb_obj.requested_by,
+                    approved_by=rb_obj.approved_by,
+                    reason=rb_obj.reason,
+                    authorization_sha256=sha,
+                    payload=rb_obj.model_dump(mode="json"),
+                    authorized_at=rb_obj.authorized_at,
+                    session=session,
+                )
+        except Exception:
+            rb_file.unlink(missing_ok=True)
+            rb_file.with_suffix(".sha256").unlink(missing_ok=True)
+            raise
         self._audit.record(
             actor_id=actor_id,
             actor_role=actor_role,
@@ -465,6 +504,7 @@ class RollbackService:
             prev_active = self._deploy_repo.get_active_deployment(env)
             prev_dep_id = prev_active.deployment_id if prev_active is not None else None
 
+            started_new_dep_id: str | None = None
             try:
                 # 1. Verify authorization receipt integrity against stored SHA-256
                 self._verify_authorization_file(
@@ -540,14 +580,20 @@ class RollbackService:
                     trust_policy_path=self._trust_policy_path,
                     require_signature=policy.require_signature,
                 )
+                started_new_dep_id = new_dep.deployment_id
 
-                # 5. Synchronize active release pointer, then stop superseded runtime process
+                # 5. Synchronize active release pointer, then stop superseded local runtime process.
+                # In docker-compose singleton 'api' mode, up -d api already replaced the container.
                 self._update_environment_release_state(
                     target_release_id=target_rel_id,
                     environment=env,
                     rollback_id=safe_rb_id,
                 )
-                if prev_dep_id and prev_dep_id != new_dep.deployment_id:
+                if (
+                    payload.mode == "local-uvicorn"
+                    and prev_dep_id
+                    and prev_dep_id != new_dep.deployment_id
+                ):
                     with contextlib.suppress(Exception):
                         self._runtime.stop(prev_dep_id)
 
@@ -576,22 +622,27 @@ class RollbackService:
                 )
                 return completed
             except Exception as exc:
-                self._repo.complete_execution(
-                    safe_rb_id,
-                    succeeded=False,
-                    previous_deployment_id=prev_dep_id,
-                    executed_deployment_id=None,
-                    error_message=str(exc),
-                )
-                self._audit.record(
-                    actor_id=actor_id,
-                    actor_role=actor_role,
-                    action="rollback.execute",
-                    resource_type="rollback",
-                    resource_id=safe_rb_id,
-                    outcome="FAILED",
-                    request_id=request_id,
-                    reason=str(exc),
-                    details={"target_release_id": target_rel_id, "environment": env},
-                )
+                if started_new_dep_id is not None and payload.mode == "local-uvicorn":
+                    with contextlib.suppress(Exception):
+                        self._runtime.stop(started_new_dep_id)
+                with contextlib.suppress(Exception):
+                    self._repo.complete_execution(
+                        safe_rb_id,
+                        succeeded=False,
+                        previous_deployment_id=prev_dep_id,
+                        executed_deployment_id=None,
+                        error_message=str(exc),
+                    )
+                with contextlib.suppress(Exception):
+                    self._audit.record(
+                        actor_id=actor_id,
+                        actor_role=actor_role,
+                        action="rollback.execute",
+                        resource_type="rollback",
+                        resource_id=safe_rb_id,
+                        outcome="FAILED",
+                        request_id=request_id,
+                        reason=str(exc),
+                        details={"target_release_id": target_rel_id, "environment": env},
+                    )
                 raise

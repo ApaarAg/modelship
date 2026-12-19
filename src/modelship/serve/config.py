@@ -1,12 +1,25 @@
 """Environment-driven runtime settings for the ModelShip inference serving API."""
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from modelship.deploy.models import PersistenceMode
+
+_PLACEHOLDER_DB_PASSWORDS = frozenset(
+    {"modelship_local_dev_pw", "changeme", "password", "postgres"}
+)
+_PLACEHOLDER_TOKENS = frozenset(
+    {
+        "modelship_local_dev_pw",
+        "changeme",
+        "replace-with-monitoring-token",
+        "dev-only-monitoring-token",
+        "secret",
+    }
+)
 
 
 class ServingSettings(BaseSettings):
@@ -61,3 +74,37 @@ class ServingSettings(BaseSettings):
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
         return str(value).strip()
+
+    @model_validator(mode="after")
+    def _validate_production_posture(self) -> Self:
+        if self.environment.strip().lower() != "production":
+            return self
+        if not self.require_signature:
+            raise ValueError(
+                "MODELSHIP_SERVE_REQUIRE_SIGNATURE must be true in production environment."
+            )
+        if self.enable_metrics or self.enable_monitoring_summaries:
+            tok = self.monitoring_auth_token
+            if not tok:
+                raise ValueError(
+                    "MODELSHIP_SERVE_MONITORING_AUTH_TOKEN is required in production when "
+                    "metrics or monitoring summaries are enabled."
+                )
+            if len(tok) < 16 or tok.lower() in _PLACEHOLDER_TOKENS:
+                raise ValueError(
+                    "MODELSHIP_SERVE_MONITORING_AUTH_TOKEN must be a non-placeholder secret "
+                    "of at least 16 characters in production."
+                )
+        if self.database_url:
+            from sqlalchemy.engine import make_url
+
+            try:
+                parsed_db = make_url(self.database_url)
+            except Exception as exc:
+                raise ValueError("Invalid MODELSHIP_SERVE_DATABASE_URL format.") from exc
+            if parsed_db.password and parsed_db.password in _PLACEHOLDER_DB_PASSWORDS:
+                raise ValueError(
+                    "Placeholder database password is forbidden in production; "
+                    "configure a strong unique database credential."
+                )
+        return self

@@ -2,11 +2,26 @@
 
 import json
 import logging
+import re
 import sys
 from datetime import UTC, datetime
 from typing import Any, TextIO
 
 from modelship.config import LogFormat, LogLevel
+
+_SENSITIVE_KEY_TOKENS = (
+    "password",
+    "secret",
+    "token",
+    "private_key",
+    "authorization",
+    "api_key",
+    "credential",
+    "passphrase",
+    "cookie",
+    "session_key",
+)
+_URL_CREDENTIALS_RE = re.compile(r"(://[^:/\s@]+:)([^@/\s]+)(@)")
 
 _STANDARD_RECORD_ATTRS = frozenset(
     {
@@ -37,13 +52,31 @@ _STANDARD_RECORD_ATTRS = frozenset(
 )
 
 
+def _redact_log_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        clean: dict[str, Any] = {}
+        for k, v in value.items():
+            lk = str(k).lower()
+            if any(tok in lk for tok in _SENSITIVE_KEY_TOKENS):
+                clean[str(k)] = "[REDACTED]"
+            else:
+                clean[str(k)] = _redact_log_value(v)
+        return clean
+    if isinstance(value, (list, tuple)):
+        return [_redact_log_value(item) for item in value]
+    if isinstance(value, str):
+        return _URL_CREDENTIALS_RE.sub(r"\1***\3", value)
+    return value
+
+
 def _extract_extra(record: logging.LogRecord) -> dict[str, Any]:
-    """Return user-supplied extra fields attached to a log record."""
-    return {
+    """Return user-supplied extra fields attached to a log record with secrets redacted."""
+    raw = {
         key: value
         for key, value in record.__dict__.items()
         if key not in _STANDARD_RECORD_ATTRS and not key.startswith("_")
     }
+    return _redact_log_value(raw)
 
 
 class StructuredJsonFormatter(logging.Formatter):

@@ -39,6 +39,23 @@ def list_rollbacks(
     )
 
 
+@router.get("/requests", response_model=PaginatedResponse[ApprovalRequestItem])
+def list_rollback_requests(
+    status_filter: str | None = Query(default=None, alias="status"),
+    target_release_id: str | None = Query(default=None),
+    environment: str | None = Query(default=None),
+    pagination: PaginationParams = Depends(),  # noqa: B008
+    _: AuthenticatedActor = Depends(_DEP_RB_READ),  # noqa: B008
+    service: RollbackService = Depends(get_rollback_service),  # noqa: B008
+) -> PaginatedResponse[ApprovalRequestItem]:
+    return service.list_rollback_requests(  # type: ignore[return-value]
+        status=status_filter,
+        target_release_id=target_release_id,
+        environment=environment,
+        pagination=pagination,
+    )
+
+
 @router.post(
     "/requests",
     response_model=ApprovalRequestItem,

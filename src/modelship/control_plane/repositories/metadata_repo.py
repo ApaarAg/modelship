@@ -534,6 +534,41 @@ class ControlPlaneMetadataRepository:
         except SQLAlchemyError as exc:
             raise PersistenceError(f"Failed loading release '{release_id}'.") from exc
 
+    def _upsert_promotion_in_session(
+        self,
+        session: Session,
+        *,
+        promotion_id: str,
+        release_id: str,
+        target_environment: str,
+        decision: str,
+        reason: str,
+        requested_by: str,
+        approved_by: str,
+        executed_by: str,
+        authorization_sha256: str,
+        payload: dict[str, Any],
+        authorized_at: datetime | str,
+    ) -> dict[str, Any]:
+        row = session.get(ControlPlanePromotionORM, promotion_id)
+        if row is None:
+            row = ControlPlanePromotionORM(
+                promotion_id=promotion_id,
+                release_id=release_id,
+                target_environment=target_environment,
+                decision=decision,
+                reason=reason,
+                requested_by=requested_by,
+                approved_by=approved_by,
+                executed_by=executed_by,
+                authorization_sha256=authorization_sha256,
+                payload=dict(payload),
+                authorized_at=parse_utc_dt(authorized_at),
+            )
+            session.add(row)
+            session.flush()
+        return _row_to_promotion(row)
+
     def upsert_promotion(
         self,
         *,
@@ -548,27 +583,26 @@ class ControlPlaneMetadataRepository:
         authorization_sha256: str,
         payload: dict[str, Any],
         authorized_at: datetime | str,
+        session: Session | None = None,
     ) -> dict[str, Any]:
+        kwargs = {
+            "promotion_id": promotion_id,
+            "release_id": release_id,
+            "target_environment": target_environment,
+            "decision": decision,
+            "reason": reason,
+            "requested_by": requested_by,
+            "approved_by": approved_by,
+            "executed_by": executed_by,
+            "authorization_sha256": authorization_sha256,
+            "payload": payload,
+            "authorized_at": authorized_at,
+        }
         try:
-            with self._session_factory() as session, session.begin():
-                row = session.get(ControlPlanePromotionORM, promotion_id)
-                if row is None:
-                    row = ControlPlanePromotionORM(
-                        promotion_id=promotion_id,
-                        release_id=release_id,
-                        target_environment=target_environment,
-                        decision=decision,
-                        reason=reason,
-                        requested_by=requested_by,
-                        approved_by=approved_by,
-                        executed_by=executed_by,
-                        authorization_sha256=authorization_sha256,
-                        payload=dict(payload),
-                        authorized_at=parse_utc_dt(authorized_at),
-                    )
-                    session.add(row)
-                    session.flush()
-                return _row_to_promotion(row)
+            if session is not None:
+                return self._upsert_promotion_in_session(session, **kwargs)
+            with self._session_factory() as own_session, own_session.begin():
+                return self._upsert_promotion_in_session(own_session, **kwargs)
         except SQLAlchemyError as exc:
             raise PersistenceError(f"Failed persisting promotion '{promotion_id}'.") from exc
 

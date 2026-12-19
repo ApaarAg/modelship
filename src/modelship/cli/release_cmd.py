@@ -28,6 +28,7 @@ from modelship.receipts.lifecycle import (
 from modelship.receipts.models import AuthorizationPolicy, TrustPolicy
 from modelship.receipts.signing import (
     default_keys_dir,
+    default_trust_policy_path,
     generate_signing_keypair,
     list_keys,
     load_trust_policy,
@@ -254,6 +255,10 @@ def sign_receipt_cmd(
         str,
         typer.Option("--signer-mode", help="Signer mode ('local' or 'ci')."),
     ] = "local",
+    trust_policy_path: Annotated[
+        Path | None,
+        typer.Option("--trust-policy", help="Optional TrustPolicy JSON path."),
+    ] = None,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Print SignatureEnvelope JSON."),
@@ -261,12 +266,18 @@ def sign_receipt_cmd(
 ) -> None:
     """Sign a release's canonical receipt using a local Ed25519 signing key."""
     try:
+        effective_trust_policy = trust_policy_path
+        if effective_trust_policy is None:
+            candidate_tp = default_trust_policy_path(None)
+            if candidate_tp.is_file():
+                effective_trust_policy = candidate_tp
         envelope = sign_receipt(
             release_id,
             key_id=key_id,
             keys_dir=keys_dir,
             output_dir=output_dir,
             signer_mode=signer_mode,
+            trust_policy_path=effective_trust_policy,
         )
     except ModelShipError as exc:
         typer.echo(f"Signing failed: {exc}", err=True)

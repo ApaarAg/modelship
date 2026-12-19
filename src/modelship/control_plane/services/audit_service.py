@@ -7,7 +7,18 @@ from modelship.logging import get_logger
 
 logger = get_logger("modelship.control_plane.audit")
 
-_SENSITIVE_KEY_TOKENS = ("password", "secret", "token", "private_key", "authorization")
+_SENSITIVE_KEY_TOKENS = (
+    "password",
+    "secret",
+    "token",
+    "private_key",
+    "authorization",
+    "api_key",
+    "credential",
+    "passphrase",
+    "cookie",
+    "session_key",
+)
 
 
 def _redact_value(value: Any) -> Any:

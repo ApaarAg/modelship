@@ -201,6 +201,23 @@ def revoke_release(
     return ReleaseItem.model_validate(row)
 
 
+@router.get("/promotion-requests", response_model=PaginatedResponse[ApprovalRequestItem])
+def list_promotion_requests(
+    status_filter: str | None = Query(default=None, alias="status"),
+    release_id: str | None = Query(default=None),
+    environment: str | None = Query(default=None),
+    pagination: PaginationParams = Depends(),  # noqa: B008
+    _: AuthenticatedActor = Depends(require_permission(Permission.RELEASES_READ)),  # noqa: B008
+    service: ReleaseService = Depends(get_release_service),  # noqa: B008
+) -> PaginatedResponse[ApprovalRequestItem]:
+    return service.list_promotion_requests(  # type: ignore[return-value]
+        status=status_filter,
+        release_id=release_id,
+        environment=environment,
+        pagination=pagination,
+    )
+
+
 @router.get("/promotions", response_model=PaginatedResponse[PromotionItem])
 def list_promotions(
     release_id: str | None = Query(default=None),

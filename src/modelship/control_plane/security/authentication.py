@@ -46,6 +46,15 @@ def verify_password(password: str, stored_hash: str) -> bool:
         p_val = int(parts[3])
         salt = base64.b64decode(parts[4].encode("ascii"), validate=True)
         expected = base64.b64decode(parts[5].encode("ascii"), validate=True)
+        if (
+            n_val < 1024
+            or n_val > (1 << 20)
+            or (n_val & (n_val - 1)) != 0
+            or not (1 <= r_val <= 32)
+            or not (1 <= p_val <= 16)
+            or not (16 <= len(expected) <= 128)
+        ):
+            return False
     except (ValueError, TypeError):
         return False
 

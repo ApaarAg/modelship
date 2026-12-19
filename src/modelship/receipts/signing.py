@@ -400,6 +400,7 @@ def sign_receipt(
     keys_dir: Path | str | None = None,
     output_dir: Path | str | None = None,
     signer_mode: str = "local",
+    trust_policy_path: Path | str | None = None,
 ) -> SignatureEnvelope:
     """Sign a release's canonical ``receipt.json`` using Ed25519 and write ``signature.json``."""
     safe_rel_id = _validate_identifier(release_id, field_name="release_id")
@@ -416,12 +417,42 @@ def sign_receipt(
         )
 
     meta_path = keys_root / f"{safe_key_id}.meta.json"
+    meta: KeyMetadata | None = None
     if meta_path.is_file():
-        meta = KeyMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
-        if meta.status in ("revoked", "retired"):
+        try:
+            meta = KeyMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SignatureError(
+                f"Malformed key metadata for '{safe_key_id}': {exc}",
+                details={"key_id": safe_key_id},
+            ) from exc
+        if meta.status != "active":
             raise SignatureError(
                 f"Cannot sign with {meta.status} signing key '{safe_key_id}'.",
                 details={"key_id": safe_key_id, "status": meta.status},
+            )
+
+    tp_entry = None
+    if trust_policy_path is not None:
+        tp = load_trust_policy(trust_policy_path=trust_policy_path)
+        tp_entry = tp.trusted_keys.get(safe_key_id)
+        if tp_entry is None:
+            raise SignatureError(
+                f"Signing key '{safe_key_id}' is not trusted in TrustPolicy.",
+                details={"key_id": safe_key_id},
+            )
+        if tp_entry.status != "active":
+            raise SignatureError(
+                f"Cannot sign with {tp_entry.status} key '{safe_key_id}' in TrustPolicy.",
+                details={"key_id": safe_key_id, "status": tp_entry.status},
+            )
+        if meta is not None and (
+            meta.status != tp_entry.status
+            or meta.public_key_pem.strip() != tp_entry.public_key_pem.strip()
+        ):
+            raise SignatureError(
+                f"Inconsistent key metadata and TrustPolicy state for '{safe_key_id}'.",
+                details={"key_id": safe_key_id},
             )
 
     receipt = load_release_receipt(safe_rel_id, output_dir=output_dir)
@@ -435,6 +466,26 @@ def sign_receipt(
 
     if not isinstance(priv_key, Ed25519PrivateKey):
         raise SignatureError(f"Signing key '{safe_key_id}' is not an Ed25519 private key.")
+
+    derived_pub_pem = (
+        priv_key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+        .strip()
+    )
+    if meta is not None and meta.public_key_pem.strip() != derived_pub_pem:
+        raise SignatureError(
+            f"Private key does not match key metadata for '{safe_key_id}'.",
+            details={"key_id": safe_key_id},
+        )
+    if tp_entry is not None and tp_entry.public_key_pem.strip() != derived_pub_pem:
+        raise SignatureError(
+            f"Private key does not match TrustPolicy public key for '{safe_key_id}'.",
+            details={"key_id": safe_key_id},
+        )
 
     sig_bytes = priv_key.sign(canonical_bytes)
     envelope = SignatureEnvelope(

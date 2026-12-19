@@ -45,6 +45,47 @@ class RollbackRepository:
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
 
+    def _create_authorization_in_session(
+        self,
+        session: Session,
+        *,
+        rollback_id: str,
+        target_environment: str,
+        current_active_release_id: str | None,
+        target_release_id: str,
+        requested_by: str,
+        approved_by: str,
+        reason: str,
+        authorization_sha256: str,
+        payload: dict[str, Any],
+        authorized_at: datetime | str,
+    ) -> dict[str, Any]:
+        existing = session.get(ControlPlaneRollbackORM, rollback_id)
+        if existing is not None:
+            return _row_to_rollback(existing)
+        row = ControlPlaneRollbackORM(
+            rollback_id=rollback_id,
+            target_environment=target_environment,
+            current_active_release_id=current_active_release_id,
+            target_release_id=target_release_id,
+            previous_deployment_id=None,
+            executed_deployment_id=None,
+            auth_status="APPROVED",
+            execution_status="NOT_EXECUTED",
+            requested_by=requested_by,
+            approved_by=approved_by,
+            executed_by=None,
+            reason=reason,
+            authorization_sha256=authorization_sha256,
+            error_message=None,
+            payload=dict(payload),
+            authorized_at=parse_utc_dt(authorized_at),
+            executed_at=None,
+        )
+        session.add(row)
+        session.flush()
+        return _row_to_rollback(row)
+
     def create_authorization_record(
         self,
         *,
@@ -58,34 +99,25 @@ class RollbackRepository:
         authorization_sha256: str,
         payload: dict[str, Any],
         authorized_at: datetime | str,
+        session: Session | None = None,
     ) -> dict[str, Any]:
+        kwargs = {
+            "rollback_id": rollback_id,
+            "target_environment": target_environment,
+            "current_active_release_id": current_active_release_id,
+            "target_release_id": target_release_id,
+            "requested_by": requested_by,
+            "approved_by": approved_by,
+            "reason": reason,
+            "authorization_sha256": authorization_sha256,
+            "payload": payload,
+            "authorized_at": authorized_at,
+        }
         try:
-            with self._session_factory() as session, session.begin():
-                existing = session.get(ControlPlaneRollbackORM, rollback_id)
-                if existing is not None:
-                    return _row_to_rollback(existing)
-                row = ControlPlaneRollbackORM(
-                    rollback_id=rollback_id,
-                    target_environment=target_environment,
-                    current_active_release_id=current_active_release_id,
-                    target_release_id=target_release_id,
-                    previous_deployment_id=None,
-                    executed_deployment_id=None,
-                    auth_status="APPROVED",
-                    execution_status="NOT_EXECUTED",
-                    requested_by=requested_by,
-                    approved_by=approved_by,
-                    executed_by=None,
-                    reason=reason,
-                    authorization_sha256=authorization_sha256,
-                    error_message=None,
-                    payload=dict(payload),
-                    authorized_at=parse_utc_dt(authorized_at),
-                    executed_at=None,
-                )
-                session.add(row)
-                session.flush()
-                return _row_to_rollback(row)
+            if session is not None:
+                return self._create_authorization_in_session(session, **kwargs)
+            with self._session_factory() as own_session, own_session.begin():
+                return self._create_authorization_in_session(own_session, **kwargs)
         except SQLAlchemyError as exc:
             raise PersistenceError(
                 f"Failed persisting rollback authorization '{rollback_id}'."

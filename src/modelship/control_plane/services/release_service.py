@@ -55,6 +55,7 @@ class ReleaseService:
         deployment_repo: DeploymentRepository | None = None,
         approval_repo: ApprovalRequestRepository | None = None,
         authorization_policy: AuthorizationPolicy | None = None,
+        approval_ttl_seconds: int = 86400,
     ) -> None:
         self._repo = metadata_repo
         self._store = artifact_store
@@ -67,6 +68,7 @@ class ReleaseService:
             mode="team",
             require_distinct_approver=True,
         )
+        self._approval_ttl_seconds = max(60, int(approval_ttl_seconds))
 
     def _authoritative_active_override(
         self, environment: str
@@ -192,6 +194,7 @@ class ReleaseService:
             keys_dir=self._keys_dir,
             output_dir=self._store.releases_root,
             signer_mode=payload.signer_mode,
+            trust_policy_path=self._trust_policy_path,
         )
         self._store.index_release_dir(rel_dir, signature_status_override="SIGNED")
         self._audit.record(
@@ -284,6 +287,7 @@ class ReleaseService:
             requested_by_user_id=actor_id,
             requested_by_username=actor_username,
             reason=payload.reason,
+            ttl_seconds=self._approval_ttl_seconds,
         )
         self._audit.record(
             actor_id=actor_id,
@@ -301,6 +305,34 @@ class ReleaseService:
             },
         )
         return row
+
+    def list_promotion_requests(
+        self,
+        *,
+        status: str | None = None,
+        release_id: str | None = None,
+        environment: str | None = None,
+        pagination: PaginationParams,
+    ) -> PaginatedResponse[dict[str, Any]]:
+        if self._approval_repo is None:
+            return build_paginated_response(
+                items=[], limit=pagination.limit, offset=pagination.offset, total=0
+            )
+        rows, total = self._approval_repo.list_requests(
+            action_type="PROMOTION",
+            status=status,
+            target_release_id=release_id,
+            target_environment=environment,
+            limit=pagination.limit,
+            offset=pagination.offset,
+            sort_order=pagination.sort_order,
+        )
+        return build_paginated_response(
+            items=rows,
+            limit=pagination.limit,
+            offset=pagination.offset,
+            total=total,
+        )
 
     def promote_release(
         self,
@@ -344,6 +376,15 @@ class ReleaseService:
             requested_by = actor_username
 
         approved_by = actor_username
+        env_file = self._store.releases_root / "environments" / f"{payload.target_environment}.json"
+        rel_json = rel_dir / "release.json"
+        prev_env_bytes = (
+            env_file.read_bytes() if (payload.activate and env_file.is_file()) else None
+        )
+        prev_rel_bytes = (
+            rel_json.read_bytes() if (payload.activate and rel_json.is_file()) else None
+        )
+
         auth_obj = authorize_promotion(
             rel_dir.name,
             target_environment=payload.target_environment,
@@ -359,16 +400,30 @@ class ReleaseService:
             trust_policy=self._active_trust_policy(),
             active_release_override=self._authoritative_active_override(payload.target_environment),
         )
-        if approval_req is not None and self._approval_repo is not None:
-            self._approval_repo.mark_consumed(
-                str(approval_req["request_id"]),
-                consumed_resource_id=auth_obj.promotion_id,
-            )
         promo_file = self._store.releases_root / "promotions" / f"{auth_obj.promotion_id}.json"
-        self._store.index_release_dir(rel_dir)
-        promo_row = self._store.index_promotion_file(promo_file)
-        if promo_row is None:
-            raise ResourceNotFoundError("Promotion authorized but could not be indexed.")
+        try:
+            self._store.index_release_dir(rel_dir)
+            with self._store.metadata_repo._session_factory() as session, session.begin():
+                if approval_req is not None and self._approval_repo is not None:
+                    self._approval_repo.mark_consumed(
+                        str(approval_req["request_id"]),
+                        consumed_resource_id=auth_obj.promotion_id,
+                        session=session,
+                    )
+                promo_row = self._store.index_promotion_file(promo_file, session=session)
+                if promo_row is None:
+                    raise ResourceNotFoundError("Promotion authorized but could not be indexed.")
+        except Exception:
+            promo_file.unlink(missing_ok=True)
+            promo_file.with_suffix(".sha256").unlink(missing_ok=True)
+            if payload.activate:
+                if prev_env_bytes is None:
+                    env_file.unlink(missing_ok=True)
+                else:
+                    env_file.write_bytes(prev_env_bytes)
+                if prev_rel_bytes is not None:
+                    rel_json.write_bytes(prev_rel_bytes)
+            raise
 
         self._audit.record(
             actor_id=actor_id,

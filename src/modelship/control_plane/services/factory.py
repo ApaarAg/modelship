@@ -44,7 +44,7 @@ def get_job_service(
     state: ControlPlaneState = Depends(get_cp_state),  # noqa: B008
 ) -> JobService:
     sf = require_session_factory(state)
-    return JobService(job_repo=JobRepository(sf), executor=state.job_executor)
+    return JobService(job_repo=JobRepository(sf), metrics=state.job_metrics)
 
 
 def get_experiment_service(
@@ -62,7 +62,7 @@ def get_candidate_service(
     sf = require_session_factory(state)
     repo = ControlPlaneMetadataRepository(sf)
     store = ArtifactStore(artifacts_dir=state.artifacts_dir, metadata_repo=repo)
-    jobs = JobService(job_repo=JobRepository(sf), executor=state.job_executor)
+    jobs = JobService(job_repo=JobRepository(sf), metrics=state.job_metrics)
     audit = AuditService(AuditLogRepository(sf))
     return CandidateService(
         metadata_repo=repo,
@@ -95,6 +95,7 @@ def get_release_service(
         deployment_repo=DeploymentRepository(sf),
         approval_repo=ApprovalRequestRepository(sf),
         authorization_policy=_server_auth_policy(state),
+        approval_ttl_seconds=state.settings.approval_request_ttl_seconds,
     )
 
 
@@ -154,4 +155,5 @@ def get_rollback_service(
         runtime_controller=state.runtime_controller,
         approval_repo=ApprovalRequestRepository(sf),
         authorization_policy=_server_auth_policy(state),
+        approval_ttl_seconds=state.settings.approval_request_ttl_seconds,
     )

@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from modelship.candidate.models import (
     CandidateRecord,
     GateReport,
@@ -135,14 +137,23 @@ class ArtifactStore:
         """List relative artifact descriptors for a training run without exposing host paths."""
         run_dir = self.resolve_run_dir(run_id)
         items: list[dict[str, Any]] = []
-        for path in sorted(p for p in run_dir.rglob("*") if p.is_file()):
-            rel = path.relative_to(run_dir).as_posix()
+        for path in sorted(p for p in run_dir.rglob("*") if not p.is_symlink() and p.is_file()):
+            rel_path = path.relative_to(run_dir)
+            if any((run_dir / part).is_symlink() for part in rel_path.parents if part != Path(".")):
+                continue
+            rel = rel_path.as_posix()
+            try:
+                resolved = safe_resolve_under(run_dir, rel)
+            except Exception:
+                continue
+            if not resolved.is_file():
+                continue
             items.append(
                 {
                     "relative_path": rel,
                     "artifact_uri": f"artifact://runs/{run_id}/{rel}",
-                    "size_bytes": path.stat().st_size,
-                    "sha256": hash_file(path),
+                    "size_bytes": resolved.stat().st_size,
+                    "sha256": hash_file(resolved),
                 }
             )
         return items
@@ -206,7 +217,7 @@ class ArtifactStore:
                 experiment_name=experiment_name,
                 model_id=model_id,
                 architecture=str(summary.get("architecture") or "custom"),
-                status="COMPLETED" if summary.get("checkpoint_sha256") else "RECORDED",
+                status="COMPLETED",
                 mlflow_run_id=summary.get("mlflow_run_id"),
                 checkpoint_sha256=summary.get("checkpoint_sha256"),
                 artifact_uri=artifact_uri("runs", run_id),
@@ -304,6 +315,7 @@ class ArtifactStore:
         )
 
     def sync_candidates(self) -> int:
+        self.sync_runs()
         if not self.candidates_root.is_dir():
             return 0
         count = 0
@@ -420,7 +432,9 @@ class ArtifactStore:
                 self.index_promotion_file(p_file)
         return count
 
-    def index_promotion_file(self, promo_path: Path) -> dict[str, Any] | None:
+    def index_promotion_file(
+        self, promo_path: Path, *, session: Session | None = None
+    ) -> dict[str, Any] | None:
         if not promo_path.is_file():
             return None
         try:
@@ -446,6 +460,7 @@ class ArtifactStore:
             authorization_sha256=hash_file(promo_path),
             payload=p_data,
             authorized_at=str(p_data.get("authorized_at") or ""),
+            session=session,
         )
 
     def index_export_dir(self, export_dir: Path) -> dict[str, Any] | None:
