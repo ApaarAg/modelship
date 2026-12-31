@@ -33,3 +33,15 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local knowledge graph & monitoring token secrets
+graphify-out/
+monitoring/prometheus/secrets/
+backend/monitoring/prometheus/secrets/
+
+# Frontend / Node / Vite
+node_modules/
+frontend/dist/
+frontend/package-lock.json
+*.tsbuildinfo
+.env.*.local

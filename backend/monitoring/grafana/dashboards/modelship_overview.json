@@ -1,0 +1,425 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "ModelShip Serving Observability: Throughput, Latency Percentiles, Errors, Health, Drift, Delayed Performance & Active Alerts",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "modelship-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "UNAVAILABLE",
+          "mappings": [
+            {
+              "options": {
+                "0": {
+                  "color": "red",
+                  "index": 1,
+                  "text": "NOT READY"
+                },
+                "1": {
+                  "color": "green",
+                  "index": 0,
+                  "text": "READY"
+                }
+              },
+              "type": "value"
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "modelship_deployment_available{deployment_id=~\"$deployment_id\"}",
+          "instant": true,
+          "range": false,
+          "legendFormat": "{{deployment_id}} ({{environment}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Deployment Health & Readiness",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "modelship-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      },
+      "id": 2,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "modelship_prediction_throughput_rps{deployment_id=~\"$deployment_id\"}",
+          "legendFormat": "Sliding RPS ({{deployment_id}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "sum by (deployment_id) (rate(modelship_predictions_total{deployment_id=~\"$deployment_id\"}[1m]))",
+          "legendFormat": "1m Avg RPS ({{deployment_id}})",
+          "refId": "B"
+        }
+      ],
+      "title": "Request Throughput (RPS)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "modelship-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "reqps"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "HTTP errors/sec"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
+      "id": 3,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "modelship_prediction_error_rate{deployment_id=~\"$deployment_id\"}",
+          "legendFormat": "Prediction Error Rate ({{deployment_id}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "sum by (status_code, path_template) (rate(modelship_http_errors_total{deployment_id=~\"$deployment_id\"}[5m]))",
+          "legendFormat": "HTTP {{status_code}} {{path_template}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Prediction & HTTP Error Rates",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "modelship-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "id": 4,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "modelship_active_alerts{deployment_id=~\"$deployment_id\"}",
+          "legendFormat": "{{severity}} ({{deployment_id}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Active Open Alerts",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "modelship-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "id": 5,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "modelship_prediction_latency_p50_ms{deployment_id=~\"$deployment_id\"}",
+          "legendFormat": "p50 ({{deployment_id}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "modelship_prediction_latency_p95_ms{deployment_id=~\"$deployment_id\"}",
+          "legendFormat": "p95 ({{deployment_id}})",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "modelship_prediction_latency_p99_ms{deployment_id=~\"$deployment_id\"}",
+          "legendFormat": "p99 ({{deployment_id}})",
+          "refId": "C"
+        }
+      ],
+      "title": "Inference Latency Percentiles (p50 / p95 / p99)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "modelship-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 0.25
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 5
+      },
+      "id": 6,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "modelship_drift_score{deployment_id=~\"$deployment_id\"}",
+          "legendFormat": "{{scope}} Max PSI ({{deployment_id}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Drift Status (Max PSI)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "modelship-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 5
+      },
+      "id": 7,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "modelship_performance_metric{deployment_id=~\"$deployment_id\"}",
+          "legendFormat": "{{metric}} ({{task}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "modelship-prometheus"
+          },
+          "expr": "sum by (mode) (modelship_prediction_persistence_failures_total{deployment_id=~\"$deployment_id\"})",
+          "legendFormat": "DB Failures ({{mode}})",
+          "refId": "B"
+        }
+      ],
+      "title": "Model Performance & Persistence Failures",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": [
+    "modelship",
+    "mlops",
+    "serving",
+    "monitoring"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "modelship-prometheus"
+        },
+        "includeAll": true,
+        "label": "Deployment",
+        "multi": false,
+        "name": "deployment_id",
+        "query": "label_values(modelship_deployment_info, deployment_id)",
+        "refresh": 2,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "title": "ModelShip Serving Overview",
+  "uid": "modelship-serving-overview",
+  "version": 1
+}

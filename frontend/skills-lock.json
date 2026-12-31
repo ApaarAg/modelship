@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "agent-desktop": {
+      "commit": "11e4b24beec815256736fb7df062cb6d7b4df6da",
+      "computedHash": "dea6af5051391487ed0b0d89de88047d987285f49d2b82c676047cc263d17581",
+      "skillPath": "skills/agent-desktop/SKILL.md",
+      "source": "vercel-labs/agent-desktop",
+      "sourceType": "github"
+    },
+    "vgpu": {
+      "commit": "7e7cfc1c5ac4218e45ffe533eecdad3455688f06",
+      "computedHash": "25243677724965329fefbe55a0e7abbaeb6564b449f65c011c985f3f2125ac3a",
+      "skillPath": "skills/vgpu/SKILL.md",
+      "source": "vercel-labs/vgpu",
+      "sourceType": "github"
+    },
+    "vgpu-agent-flow": {
+      "commit": "7e7cfc1c5ac4218e45ffe533eecdad3455688f06",
+      "computedHash": "5b512bcac9f1f297e4dd8ca5e9bb801f7525fbe56c49ab14500ec9e19e5b7a98",
+      "skillPath": ".claude/skills/vgpu-agent-flow/SKILL.md",
+      "source": "vercel-labs/vgpu",
+      "sourceType": "github"
+    },
+    "visual-explainer": {
+      "commit": "7e7cfc1c5ac4218e45ffe533eecdad3455688f06",
+      "computedHash": "2b3eda9707a419798936975ba7896034b1169c5fa984fd529e8524fbddec9a4b",
+      "skillPath": ".claude/skills/visual-explainer/SKILL.md",
+      "source": "vercel-labs/vgpu",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+# Control Plane & Worker container image for ModelShip.
+# Kept separate from the lightweight PyTorch-free serving image (Dockerfile).
+# PyTorch CPU wheels are required here for ONNX export (POST /v1/exports) and
+# durable worker PyTorch quality-gate evaluation (mship worker run).
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=5 \
+    MODELSHIP_CP_HOST=0.0.0.0 \
+    MODELSHIP_CP_PORT=8001
+
+WORKDIR /app
+
+# 1. Install PyTorch CPU wheels in a dedicated, cached layer before copying app source
+#    so code edits never invalidate the large ML wheel download.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --upgrade pip \
+    && pip install --index-url https://download.pytorch.org/whl/cpu \
+        "torch>=2.5.0" "torchvision>=0.20.0"
+
+# 2. Copy project metadata, migrations, and source, then install modelship.
+COPY pyproject.toml README.md alembic.ini ./
+COPY migrations ./migrations
+COPY src ./src
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install . \
+    && groupadd --system --gid 10001 modelship \
+    && useradd --system --uid 10001 --gid modelship --create-home --home-dir /home/modelship modelship \
+    && mkdir -p /app/.modelship \
+    && chown -R modelship:modelship /app /home/modelship
+
+USER modelship
+
+EXPOSE 8001
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health/live', timeout=2)"]
+
+CMD ["uvicorn", "modelship.control_plane.app:app", "--host", "0.0.0.0", "--port", "8001"]
